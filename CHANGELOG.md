@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.5 - 2026-12-29
+
+- Fixed: `merge` lost edits when a record repeats a tag (the two `Projectile_Info` blocks of a weapon). Each edit moved its block to the end, so the next one hit the wrong block and the report showed a conflict of a mod with itself. Blocks now stay where they are.
+- Fixed: `clone_record` and `remove_record` crashed on tables without a `Records` element, such as `weapons.xtbl`, the README's own example. A clone is placed right after its source.
+- Fixed: the diff and the scope guard did not see a change in the first of two repeated blocks. The diff names it by position, `Projectile_Info[0]/Speed`, and job fields take the same form.
+
 ## 0.2.4 - 2026-11-25
 
 - Fixed: `SRFORGE_GAME_SRTT` / `SRFORGE_GAME_SRIV` now reach every CLI command. Before, only `discover` and `doctor` read them, so `asset`, `xtbl query --game`, `mod patch`, `mod build` and `merge` failed with SRF-GAME-002 ("installation not found") for any install outside a Steam library, even though the error's own hint said to set those variables. `discover` and `doctor` also gave one game's folder to both games, so setting only `SRFORGE_GAME_SRIV` made SRTT look installed at the SRIV path. Each variable now applies to its own game only, the same way the MCP server already did it.

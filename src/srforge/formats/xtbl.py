@@ -59,13 +59,19 @@ class Xtbl:
         return None
 
     def get_field(self, record_name: str, field_path: str):
-        """field_path like 'Damage' or 'Physics/Ragdoll_Impulse'."""
+        """field_path like 'Damage', 'Physics/Ragdoll_Impulse' or 'Projectile_Info[1]/Speed'
+        (the second of two repeated blocks; without a number it is the first)."""
         r = self.find_record(record_name)
         if r is None:
             raise KeyError(f"record {record_name!r} not found")
         el = r
         for part in field_path.split("/"):
-            el = el.find(part)
+            numbered = re.fullmatch(r"(.+)\[(\d+)\]", part)
+            if numbered:
+                same = el.findall(numbered[1])
+                el = same[int(numbered[2])] if int(numbered[2]) < len(same) else None
+            else:
+                el = el.find(part)
             if el is None:
                 raise KeyError(f"field {field_path!r} not found in {record_name!r}")
         return el
@@ -79,6 +85,13 @@ class Xtbl:
         self.set_field(record_name, field_path, cur * factor)
         return cur * factor
 
+    def _container(self, record):
+        """The element that holds `record`: <Records> in some tables, <Table> in others (weapons.xtbl)."""
+        for parent in self.root.iter():
+            if any(child is record for child in parent):
+                return parent
+        raise KeyError("the record is not in this table")
+
     def clone_record(self, source_name: str, new_name: str) -> bool:
         src = self.find_record(source_name)
         if src is None:
@@ -90,14 +103,15 @@ class Xtbl:
         name_el = dup.find("Name")
         if name_el is not None:
             name_el.text = new_name
-        self.root.find("Records").append(dup)
+        box = self._container(src)
+        box.insert(list(box).index(src) + 1, dup)
         return True
 
     def remove_record(self, name: str) -> bool:
         r = self.find_record(name)
         if r is None:
             return False
-        self.root.find("Records").remove(r)
+        self._container(r).remove(r)
         return True
 
     def validate(self):
@@ -142,31 +156,39 @@ def semantic_diff(a: "Xtbl", b: "Xtbl"):
 
 
 def _diff_elem(ea, eb, rec, path, out):
-    ca = [c for c in ea if isinstance(c.tag, str)]
-    cb = [c for c in eb if isinstance(c.tag, str)]
-    ta = {c.tag: c for c in ca}
-    tb = {c.tag: c for c in cb}
-    for t, bel in tb.items():
-        p = f"{path}/{t}" if path else t
-        if t not in ta:
+    """Children are paired by tag, and a repeated tag by position: the second <Projectile_Info>
+    of a weapon is Projectile_Info[1]."""
+    ca, cb = _slots(ea), _slots(eb)
+    repeated = {tag for tag, i in [*ca, *cb] if i}
+    for (tag, i), bel in cb.items():
+        p = (f"{path}/" if path else "") + tag + (f"[{i}]" if tag in repeated else "")
+        ael = ca.get((tag, i))
+        if ael is None:
             out.append({"type": "field_added", "record": rec, "field": p,
                         "new": (bel.text or "")})
             continue
-        ael = ta[t]
         at = (ael.text or "")
         bt = (bel.text or "")
-        kids_a = [c for c in ael if isinstance(c.tag, str)]
-        kids_b = [c for c in bel if isinstance(c.tag, str)]
-        if kids_a or kids_b:
+        if any(isinstance(c.tag, str) for c in [*ael, *bel]):
             _diff_elem(ael, bel, rec, p, out)
         elif at != bt:
             out.append({"type": "field_changed", "record": rec, "field": p,
                         "old": at, "new": bt})
-    for t, ael in ta.items():
-        if t not in tb:
-            p = f"{path}/{t}" if path else t
+    for (tag, i), ael in ca.items():
+        if (tag, i) not in cb:
+            p = (f"{path}/" if path else "") + tag + (f"[{i}]" if tag in repeated else "")
             out.append({"type": "field_removed", "record": rec, "field": p,
                         "old": (ael.text or "")})
+
+
+def _slots(e) -> dict:
+    seen, out = {}, {}
+    for c in e:
+        if isinstance(c.tag, str):
+            i = seen.get(c.tag, 0)
+            seen[c.tag] = i + 1
+            out[(c.tag, i)] = c
+    return out
 
 
 # ---------- helpers ----------

@@ -265,6 +265,41 @@ def t_scope_guard_fails_on_unexpected():
         assert "SRF-DIFF-001" in e.code
 
 
+def _gun(a, b, clip):
+    return ("<root><Table><Weapon><Name>Gun</Name>"
+            f"<Projectile_Info><Speed>{a}</Speed></Projectile_Info><Projectile_Info><Speed>{b}</Speed></Projectile_Info>"
+            f"<Clip>{clip}</Clip></Weapon><Weapon><Name>Other</Name><Clip>1</Clip></Weapon></Table></root>")
+
+
+def t_repeated_blocks_are_edited_diffed_and_merged_in_place():
+    from srforge.core import merger
+    from srforge.formats.xtbl import Xtbl
+    x = Xtbl(_gun(100, 200, 6))
+    x.set_field("Gun", "Projectile_Info[1]/Speed", 777)
+    assert xtbl_mod.semantic_diff(Xtbl(_gun(100, 200, 6)), x) == [
+        {"type": "field_changed", "record": "gun", "field": "Projectile_Info[1]/Speed", "old": "200", "new": "777"}]
+    first = xtbl_mod.semantic_diff(Xtbl(_gun(100, 200, 6)), Xtbl(_gun(101, 200, 6)))
+    assert [c["field"] for c in first] == ["Projectile_Info[0]/Speed"], first
+    d = tempfile.mkdtemp()
+    for name, text in (("van", _gun(100, 200, 6)), ("ModA", _gun(111, 222, 6)), ("ModB", _gun(100, 200, 9))):
+        os.makedirs(os.path.join(d, name))
+        open(os.path.join(d, name, "weapons.xtbl"), "w", encoding="utf-8").write(text)
+    out = os.path.join(d, "out")
+    rep = merger.merge_tables(os.path.join(d, "van"), [os.path.join(d, "ModA"), os.path.join(d, "ModB")], out)
+    gun = Xtbl.load(os.path.join(out, "weapons.xtbl")).find_record("Gun")
+    assert [c.tag for c in gun] == ["Name", "Projectile_Info", "Projectile_Info", "Clip"], [c.tag for c in gun]
+    assert [s.text for s in gun.iter("Speed")] == ["111", "222"] and gun.find("Clip").text == "9"
+    assert '"conflicts": [{' not in json.dumps(rep, default=str), rep
+
+
+def t_clone_and_remove_in_a_table_without_records():
+    from srforge.formats.xtbl import Xtbl
+    x = Xtbl(_gun(100, 200, 6))
+    assert x.clone_record("Gun", "Gun 2")
+    assert [r.find("Name").text for r in x.records()] == ["Gun", "Gun 2", "Other"]
+    assert x.remove_record("Gun") and [r.find("Name").text for r in x.records()] == ["Gun 2", "Other"]
+
+
 def t_merge_union_and_conflict():
     """Cross-mod table merge: additions union, distinct edits coexist,
     same-field conflicts logged (later wins), vanilla never touched."""
@@ -403,6 +438,8 @@ if __name__ == "__main__":
     check("E2E extract->patch->diff->scope->build", t_e2e_extract_patch_build_diff_receipt)
     check("scope guard rejects collateral damage", t_scope_guard_fails_on_unexpected)
     check("merge union + conflict", t_merge_union_and_conflict)
+    check("repeated blocks: edit, diff and merge in place", t_repeated_blocks_are_edited_diffed_and_merged_in_place)
+    check("clone and remove without <Records>", t_clone_and_remove_in_a_table_without_records)
     check("malformed job rejected cleanly", t_malformed_job_rejected)
     check("CLI honours SRFORGE_GAME_<KEY> per game", t_cli_env_override_per_game)
 

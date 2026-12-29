@@ -187,7 +187,7 @@ def guard_scope(ops, changes):
         elif op.get("record"):
             want_records.add(str(op["record"]).lower())
     got_records = {c["record"].lower() for c in changes if c.get("type", "").startswith("record_")}
-    got_records |= {c["record"].lower() for c in changes if c.get("type") == "field_changed"}
+    got_records |= {c["record"].lower() for c in changes if c.get("type", "").startswith("field_")}
     unexpected = got_records - want_records
     if unexpected:
         raise ForgeError(

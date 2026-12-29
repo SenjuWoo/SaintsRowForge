@@ -23,6 +23,14 @@ from .receipts import ForgeError
 from ..formats import xtbl as xtbl_mod
 
 
+def _swap(parent, old, new):
+    """Put `new` where `old` was: a repeated tag is addressed by its position, so moving one to the
+    end made the next edit hit the wrong block."""
+    at = next(i for i, child in enumerate(parent) if child is old)
+    del parent[at]
+    parent.insert(at, new)
+
+
 def _subtree_str(el):
     return ET.tostring(el, encoding="unicode")
 
@@ -164,8 +172,7 @@ def merge_tables(vanilla_dir, mod_dirs, out_dir):
                 if ch["vanilla_el"] is not None:
                     untouched = _canon(target) == _canon(ch["vanilla_el"])
                     if untouched:
-                        cur.remove(target)
-                        cur.append(new_el)
+                        _swap(cur, target, new_el)
                         entry["applied"].append(
                             f"{src}: {ch['record']}.{ch['field']} modified")
                     else:
@@ -174,8 +181,7 @@ def merge_tables(vanilla_dir, mod_dirs, out_dir):
                             "winner": src,
                             "kept": _subtree_str(target)[:120],
                             "incoming": _subtree_str(ch["mod_el"])[:120]})
-                        cur.remove(target)
-                        cur.append(new_el)
+                        _swap(cur, target, new_el)
                 elif target is None:
                     cur.append(new_el)
                     entry["applied"].append(f"{src}: {ch['record']}.{ch['field']} added")
@@ -185,8 +191,7 @@ def merge_tables(vanilla_dir, mod_dirs, out_dir):
                         "record": ch["record"], "field": ch["field"],
                         "winner": src, "kept": _subtree_str(target)[:120],
                         "incoming": _subtree_str(ch["mod_el"])[:120]})
-                    cur.remove(target)
-                    cur.append(new_el)
+                    _swap(cur, target, new_el)
             for rm in d["removed"]:
                 # true deletions of VANILLA records only (full-table mods always
                 # lack other layers' additions - that is not a removal)
