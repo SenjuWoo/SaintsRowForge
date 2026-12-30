@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.6 - 2026-12-30
+
+Saints Row: The Third works from query to build.
+
+- Fixed: every command opens version 0x06 packfiles, and mods for Saints Row: The Third are written as 0x06. Before, everything after asset search failed with "unsupported packfile version 0x6", and a build produced a Saints Row IV package.
+- Fixed: the v06 writer left out the file size and aligned files to 16 bytes instead of 2048, so other tools could not read its packages. Uncompressed packages now match Gibbed's packer byte for byte.
+- Fixed: Saints Row IV packages could carry a wrong header checksum, and names with an odd length were misread by ThomasJepp's tools. They now match his writer byte for byte.
+- Fixed: a loose table in the game folder broke every read of that table. Edits start from the packed original, a warning names the loose file, and `--installed` reads it.
+- Fixed: every package of a multi-table mod held all of the mod's tables. Each now holds its own.
+- Fixed: the MCP tools failed in the documented order, and `sr_mod_build` left no package or receipt in place. The server now runs the same code as the commands, reports the forge's version and answers in the client's protocol version.
+- Fixed: `SRFORGE_GAME_SRTT` / `SRFORGE_GAME_SRIV` lost to a Steam copy. They now win, and one that points to a missing folder is an error.
+- Fixed: saving a table dropped the XML declaration, the comments before the first element and attributes on fields, and could write invalid XML. Everything an edit does not name now stays as it was, including encoding and line ends, and a table that does not read back is not saved.
+- Fixed: a missing workspace, an empty job list or a missing mod folder counted as success, some errors ended in a traceback, and some hints named commands that do not exist. With `--json` every error is one object with `error`, `fix` and `next`.
+- Fixed: the scope guard only compared records. A changed field that no job names now fails the build too, as the README says.
+- Added: `release/loose/` with the edited tables and an `INSTALL.txt` for your game folder. The guides describe loose files, not extra packages; loading a build in the game is still unverified.
+- Added: `doctor` shows which edition of Saints Row IV is installed and warns on Re-Elected. The README has the Steam steps for the legacy version.
+- Added: `srforge capabilities` and `srforge --version`.
+- Changed: language files, the Lua check, ASM and str2 are listed as "library only", because no command reaches them.
+- Changed: reading one field through MCP takes a path such as `Weapon/Damage`, as in the CLI. A wrong path is an error that names the right one.
+- Removed: `APPLY-KNOWLEDGE-PACK.ps1` and the roadmap in `knowledge/`.
+
 ## 0.2.5 - 2026-12-29
 
 - Fixed: `merge` lost edits when a record repeats a tag (the two `Projectile_Info` blocks of a weapon). Each edit moved its block to the end, so the next one hit the wrong block and the report showed a conflict of a mod with itself. Blocks now stay where they are.

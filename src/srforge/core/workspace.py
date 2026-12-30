@@ -9,10 +9,33 @@ WORKSPACE_DIRS = ["source/jobs", "source", "extracted", "working", "generated",
                   "package", "logs", "receipts", "tests", "release"]
 
 
+def forge_root():
+    """The data folder: SRFORGE_HOME, else %LOCALAPPDATA%/SaintsRowForge, else the checkout."""
+    env = os.environ.get("SRFORGE_HOME")
+    if env:
+        return env
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        root = os.path.join(local, "SaintsRowForge")
+        try:
+            os.makedirs(root, exist_ok=True)
+            return root
+        except OSError:
+            pass
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+
+
 def new_workspace(root, name, game):
+    if not name or name in (".", "..") or os.path.basename(name) != name or ":" in name:
+        raise ForgeError("SRF-WS-004", f"a workspace needs a plain folder name, not {name!r}",
+                         hint="run: srforge mod new <name> --game sriv")
+    if game not in ("srtt", "sriv"):
+        raise ForgeError("SRF-GAME-001", f"a workspace needs a game, not {game!r}",
+                         hint="run: srforge mod new <name> --game sriv")
     ws = os.path.abspath(os.path.join(root, name))
     if os.path.exists(ws):
-        raise ForgeError("SRF-WS-001", f"workspace '{name}' already exists at {ws}")
+        raise ForgeError("SRF-WS-001", f"workspace '{name}' already exists at {ws}",
+                         hint="choose another name, or move that folder away")
     os.makedirs(ws)
     for d in WORKSPACE_DIRS:
         os.makedirs(os.path.join(ws, d), exist_ok=True)
@@ -29,9 +52,9 @@ def new_workspace(root, name, game):
 
 
 def load_workspace(path):
-    pj = os.path.join(path, "project.json")
+    pj = os.path.join(path or "", "project.json")
     if not os.path.isfile(pj):
-        raise ForgeError("SRF-WS-002", f"no project.json under {path}",
+        raise ForgeError("SRF-WS-002", f"no workspace at {path!r} (project.json is missing)",
                          hint="run: srforge project new <name> --game sriv")
     with open(pj, "r", encoding="utf-8") as f:
         return json.load(f)

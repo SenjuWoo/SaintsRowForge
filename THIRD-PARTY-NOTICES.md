@@ -16,6 +16,14 @@ provenance (source URL + SHA-256 in `tools_vault/manifest.json`).
   project's license, but credit is given here per the upstream project's
   community conventions.
 
+## Gibbed.Volition
+
+- Source: https://github.com/gibbed/Gibbed.Volition
+- License: zlib.
+- Used for: the layout of version 0x06 packfiles (`src/srforge/formats/vpp06.py`
+  is an independent Python implementation) and for comparing the forge's output
+  with its packer. Nothing of it is included.
+
 ## Zinyak's Cache Of Wonders (Volition, official SR4 SDK)
 
 - Source: https://github.com/volition-inc/Zinyaks-Cache-Of-Wonders

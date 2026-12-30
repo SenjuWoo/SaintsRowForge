@@ -69,6 +69,17 @@ def scan_archive(zip_path):
     return {"problems": problems, "executables": exes}
 
 
+def status(vault_dir):
+    """{tool: ready | broken} for everything the vault manifest registers."""
+    try:
+        with open(os.path.join(vault_dir, "manifest.json"), "r", encoding="utf-8") as f:
+            tools = json.load(f).get("tools", {})
+    except OSError:
+        return {}
+    return {name: "ready" if t.get("source") and os.path.isfile(os.path.join(t.get("dir", ""), t.get("exe", "")))
+            else "broken" for name, t in tools.items()}
+
+
 def import_inbox(inbox_dir, vault_dir):
     """Identify known components in Inbox by hash; install into the vault."""
     manifest_path = os.path.join(vault_dir, "manifest.json")

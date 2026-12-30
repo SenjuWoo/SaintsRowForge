@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "owner": "saintsrowforge",
+  "upstreams": [
+    {
+      "id": "thomasjepp-saintsrow",
+      "kind": "github-commit",
+      "source": "saintsrowmods2/ThomasJepp.SaintsRow",
+      "tested": "13f74c53f639e062b05eeaadc9e8068a52fce825",
+      "adopt": "src/srforge/formats/vpp.py",
+      "note": "Reference for v0A packfiles, the v06 reader, ASM and strings. The v0A hashes in tests/run_tests.py are this commit's output."
+    },
+    {
+      "id": "gibbed-volition",
+      "kind": "github-commit",
+      "source": "gibbed/Gibbed.Volition",
+      "tested": "5f921fa3e4f510977939e3342360dcf89ea92150",
+      "adopt": "src/srforge/formats/vpp06.py",
+      "note": "Reference for the v06 writer and the ASM data offset. The v06 hashes in tests/run_tests.py are this commit's output."
+    },
+    {
+      "id": "kinzies-toy-box",
+      "kind": "github-commit",
+      "source": "volition-inc/Kinzies-Toy-Box",
+      "tested": "10ceee44271805d3feee9db27b0f1ff5fff9f452",
+      "adopt": "src/srforge/formats/vpp06.py",
+      "note": "Volition's own file_formats.md for v06."
+    },
+    {
+      "id": "mcp-protocol",
+      "kind": "manual",
+      "source": "https://modelcontextprotocol.io/specification/versioning",
+      "tested": "2025-11-25",
+      "adopt": "mcp_server/server.py",
+      "note": "PROTOCOL_VERSIONS lists the handshake-based revisions the server answers; 2026-07-28 replaced the handshake (PLAN P10)."
+    },
+    {
+      "id": "sriv-legacy-branch",
+      "kind": "manual",
+      "source": "https://steamdb.info/app/206420/depots",
+      "tested": "sriv_legacy",
+      "adopt": "src/srforge/core/discovery.py",
+      "note": "Steam beta branch named in LEGACY_STEPS and the README."
+    }
+  ]
+}

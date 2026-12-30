@@ -9,7 +9,8 @@ MCP client (Hermes, Claude Desktop, Codex, ...):
         "args": ["<forge>/mcp_server/server.py"]
     }
 
-Every tool wraps the SAME core the CLI uses; results are JSON text.
+Every tool is a thin wrapper around srforge.core.flow, the same functions the
+CLI runs; results are JSON text.
 """
 import json
 import os
@@ -19,37 +20,16 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from srforge.core.receipts import ForgeError
-from srforge.core import discovery, capabilities, modbuild
-from srforge.core.workspace import new_workspace, load_workspace
+from srforge import __version__
+from srforge.core import capabilities, flow, modbuild
+from srforge.core.receipts import as_forge_error
 
-PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "saints-row-forge", "version": "1.0.0"}
-
-
-# ---------------------------------------------------------------- helpers
-
-def _index(game):
-    from srforge.core.index import GameIndex
-    extra = [os.environ.get(f"SRFORGE_GAME_{game.upper()}")]
-    det = discovery.find_game(game, [e for e in extra if e])
-    if not det:
-        raise ForgeError("SRF-GAME-002", f"{game} installation not found",
-                         hint="set SRFORGE_GAME_SRTT / SRFORGE_GAME_SRIV "
-                              "or run srforge discover")
-    return GameIndex(det["install_path"], game)
-
-
-def _j(obj):
-    return json.dumps(obj, indent=2, default=str)
-
-
-def _game_of(workspace):
-    meta = load_workspace(workspace)
-    g = meta.get("game")
-    if not g:
-        raise ForgeError("SRF-WS-001", f"workspace has no game: {workspace}")
-    return g
+# Revisions that open with initialize; newest first. The server only offers tools with text
+# results, which is the same in all of them.
+PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+SERVER_INFO = {"name": "saints-row-forge", "version": __version__}
+GAME = {"type": "string", "enum": list(flow.GAMES)}
+TEXT = {"type": "string"}
 
 
 # ------------------------------------------------------------------ tools
@@ -58,50 +38,33 @@ def _game_of(workspace):
 TOOLS = {}
 
 
-def tool(name, schema, desc):
+def tool(name, properties, required, desc):
     def deco(fn):
-        TOOLS[name] = (fn, schema, desc)
+        TOOLS[name] = (fn, {"type": "object", "properties": properties, "required": required}, desc)
         return fn
     return deco
 
 
-@tool("sr_doctor", {"type": "object", "properties": {}},
-      "Full health report: both games, asset indexes, capability statuses.")
+@tool("sr_doctor", {}, [],
+      "Full health report: both games, editions, asset indexes, capability statuses.")
 def sr_doctor(a):
-    out = {}
-    for game in ("srtt", "sriv"):
-        det = discovery.find_game(game, [os.environ.get(f"SRFORGE_GAME_{game.upper()}")]
-                                  if os.environ.get(f"SRFORGE_GAME_{game.upper()}") else [])
-        entry = {"found": bool(det)}
-        if det:
-            idx = _index(game)
-            entry["install_path"] = det["install_path"]
-            entry["indexed_files"] = len(idx.entries)
-            entry["capabilities"] = capabilities.for_game(game)
-        out[game] = entry
-    return out
+    return flow.doctor()
 
 
-@tool("sr_game_detect",
-      {"type": "object", "properties": {}},
-      "Detect installed Saints Row games (Steam paths, overrides via env).")
+@tool("sr_game_detect", {}, [],
+      "Detect installed Saints Row games. SRFORGE_GAME_SRTT / SRFORGE_GAME_SRIV beat Steam's copy.")
 def sr_game_detect(a):
-    return {g: discovery.find_game(g, [os.environ.get(f"SRFORGE_GAME_{g.upper()}")]
-                                   if os.environ.get(f"SRFORGE_GAME_{g.upper()}") else [])
-            for g in ("srtt", "sriv")}
+    found = flow.discover()
+    return {g: found.get(g) for g in flow.GAMES}
 
 
-@tool("sr_capabilities",
-      {"type": "object", "properties": {"game": {"type": "string",
-       "enum": ["srtt", "sriv"]}}, "required": ["game"]},
+@tool("sr_capabilities", {"game": GAME}, ["game"],
       "Per-game capability matrix with honest statuses.")
 def sr_capabilities(a):
     return capabilities.for_game(a["game"])
 
 
-@tool("sr_knowledge_search",
-      {"type": "object", "properties": {"query": {"type": "string"}},
-       "required": ["query"]},
+@tool("sr_knowledge_search", {"query": TEXT}, ["query"],
       "Search the additive knowledge/ layer (format notes, SDK recipes, "
       "upstream source map). Reference only - never proof of a capability.")
 def sr_knowledge_search(a):
@@ -111,213 +74,123 @@ def sr_knowledge_search(a):
     return {"results": (r.stdout + r.stderr)[-4000:]}
 
 
-@tool("sr_asset_search",
-      {"type": "object",
-       "properties": {"game": {"type": "string"}, "pattern": {"type": "string"},
-                      "limit": {"type": "integer"}},
-       "required": ["game", "pattern"]},
-      "Find assets by substring/regex across the indexed game archives.")
+@tool("sr_asset_search", {"game": GAME, "pattern": TEXT, "limit": {"type": "integer"}}, ["game", "pattern"],
+      "Find game files by a part of their name; shows the copy the game uses.")
 def sr_asset_search(a):
-    idx = _index(a["game"])
-    pat = a["pattern"].lower()
-    lim = int(a.get("limit", 50))
-    hits = [{"logical": n, "container": c, "precedence": p}
-            for n, c, p in idx.entries if pat in n][:lim]
+    hits = flow.index_for(a["game"]).search(a["pattern"], int(a.get("limit", 50)))
     return {"matches": hits, "total_shown": len(hits)}
 
 
-@tool("sr_asset_origin",
-      {"type": "object",
-       "properties": {"game": {"type": "string"}, "name": {"type": "string"}},
-       "required": ["game", "name"]},
-      "Which archive wins for a logical file under load precedence.")
+@tool("sr_asset_origin", {"game": GAME, "name": TEXT}, ["game", "name"],
+      "Every copy of a game file, best first: which packfile or loose file wins.")
 def sr_asset_origin(a):
-    h = _index(a["game"]).find(a["name"])
-    return h or {"error": "not found"}
+    return flow.index_for(a["game"]).origin(a["name"])
 
 
-@tool("sr_asset_extract",
-      {"type": "object",
-       "properties": {"game": {"type": "string"}, "name": {"type": "string"},
-                      "dest": {"type": "string"}},
-       "required": ["game", "name", "dest"]},
-      "Extract one logical file to dest directory.")
+@tool("sr_asset_extract", {"game": GAME, "name": TEXT, "dest": TEXT, "installed": {"type": "boolean"}},
+      ["game", "name", "dest"],
+      "Extract one game file to the dest directory: the packed original, or the installed loose file "
+      "with installed=true.")
 def sr_asset_extract(a):
-    return modbuild.extract_to(_index(a["game"]), a["name"], a["dest"])
+    return modbuild.extract_to(flow.index_for(a["game"]), a["name"], a["dest"], installed=bool(a.get("installed")))
 
 
 @tool("sr_xtbl_query",
-      {"type": "object",
-       "properties": {"game": {"type": "string"}, "file": {"type": "string"},
-                      "record": {"type": "string"}, "field": {"type": "string"}},
-       "required": ["game", "file", "record"]},
-      "Read a record (or single field) from an XTBL inside vanilla archives.")
+      {"game": GAME, "file": TEXT, "record": TEXT, "field": TEXT, "installed": {"type": "boolean"}},
+      ["game", "file", "record"],
+      "Read a record, or one field by its path (Weapon/Damage), from a table in the game's packfiles.")
 def sr_xtbl_query(a):
-    import tempfile
-    from srforge.formats.xtbl import Xtbl
-    with tempfile.TemporaryDirectory() as td:
-        modbuild.extract_to(_index(a["game"]), a["file"], td)
-        x = Xtbl(open(os.path.join(td, os.path.basename(a["file"])),
-                      encoding="utf-8", errors="replace").read())
-    r = x.find_record(a["record"])
-    if r is None:
-        raise ForgeError("SRF-XTBL-004", f"record not found: {a['record']}")
-    if a.get("field"):
-        el = r.find(".//" + a["field"])
-        return {"record": a["record"], "field": a["field"],
-                "value": None if el is None else (el.text or "").strip()}
-    return {"record": a["record"],
-            "fields": {c.tag: (c.text or "").strip()
-                       for c in r if not len(c)}}
+    return flow.query(a["game"], a["file"], a["record"], a.get("field"), installed=bool(a.get("installed")))
 
 
-@tool("sr_project_new",
-      {"type": "object",
-       "properties": {"name": {"type": "string"}, "game": {"type": "string"}},
-       "required": ["name", "game"]},
-      "Create a mod workspace under %LOCALAPPDATA%/SaintsRowForge/Workspaces.")
+@tool("sr_project_new", {"name": TEXT, "game": GAME}, ["name", "game"],
+      "Create a mod workspace in the forge's Workspaces folder.")
 def sr_project_new(a):
-    root = os.path.join(os.environ.get("SRFORGE_HOME",
-                        os.path.join(os.environ["LOCALAPPDATA"], "SaintsRowForge")),
-                        "Workspaces")
-    return {"workspace": new_workspace(root, a["name"], a["game"])}
+    return {"workspace": flow.workspace_new(a["name"], a["game"])}
 
 
-@tool("sr_mod_patch",
-      {"type": "object", "properties": {"workspace": {"type": "string"}},
-       "required": ["workspace"]},
-      "Apply source/jobs/*.json operations to extracted files -> working/.")
+@tool("sr_mod_patch", {"workspace": TEXT}, ["workspace"],
+      "Extract the tables source/jobs/*.json names if needed, then apply the operations -> working/.")
 def sr_mod_patch(a):
-    ws = a["workspace"]
-    ops = modbuild.load_jobs(ws)
-    res = modbuild.apply_ops(ops, os.path.join(ws, "extracted"),
-                             os.path.join(ws, "working"))
-    return {"patched": len(res), "results": res}
+    return flow.patch(a["workspace"])
 
 
-@tool("sr_mod_diff",
-      {"type": "object", "properties": {"workspace": {"type": "string"}},
-       "required": ["workspace"]},
+@tool("sr_mod_diff", {"workspace": TEXT}, ["workspace"],
       "Semantic diff extracted vs working + scope guard.")
 def sr_mod_diff(a):
-    ws = a["workspace"]
-    changes = modbuild.semantic_diff_report(os.path.join(ws, "extracted"),
-                                            os.path.join(ws, "working"))
-    ops = modbuild.load_jobs(ws)
-    modbuild.guard_scope(ops, changes)
-    return {"changed_fields": len(changes), "changes": changes}
+    return flow.diff(a["workspace"])
 
 
-@tool("sr_mod_build",
-      {"type": "object", "properties": {"workspace": {"type": "string"}},
-       "required": ["workspace"]},
-      "Build distributable package(s) + receipt; reopen-verifies output.")
+@tool("sr_mod_build", {"workspace": TEXT}, ["workspace"],
+      "Patch, check and build: release/ gets the loose tables, INSTALL.txt and packages that were read "
+      "back; receipts/ gets the receipt.")
 def sr_mod_build(a):
-    ws = a["workspace"]
-    game = _game_of(ws)
-    idx = _index(game)
-    ops = modbuild.load_jobs(ws)
-    files = sorted({op["file"] for op in ops if op.get("file")})
-    for f in files:
-        if not os.path.isfile(os.path.join(ws, "extracted", f)):
-            modbuild.extract_to(idx, f, os.path.join(ws, "extracted"))
-    modbuild.apply_ops(ops, os.path.join(ws, "extracted"),
-                       os.path.join(ws, "working"))
-    changes = modbuild.semantic_diff_report(os.path.join(ws, "extracted"),
-                                            os.path.join(ws, "working"))
-    modbuild.guard_scope(ops, changes)
-    pkg_dir = os.path.join(ws, "package")
-    os.makedirs(pkg_dir, exist_ok=True)
-    built = []
-    for f in files:
-        src = os.path.join(ws, "working", f)
-        out_vpp = os.path.join(pkg_dir, os.path.splitext(f)[0] + ".vpp_pc")
-        built.append(modbuild.build_package(game, os.path.dirname(src),
-                                            out_vpp))
-    return {"status": "verified_static", "built": built,
-            "changed_fields": len(changes)}
+    return flow.build(a["workspace"])
 
 
-@tool("sr_conflicts",
-      {"type": "object",
-       "properties": {"workspace_a": {"type": "string"},
-                      "workspace_b": {"type": "string"}},
-       "required": ["workspace_a", "workspace_b"]},
-      "Files two mods both touch (would conflict on install).")
+@tool("sr_conflicts", {"workspace_a": TEXT, "workspace_b": TEXT}, ["workspace_a", "workspace_b"],
+      "Tables two workspaces both touch (would conflict on install).")
 def sr_conflicts(a):
-    def touched(ws):
-        try:
-            return sorted({op["file"] for op in modbuild.load_jobs(ws)
-                           if op.get("file")})
-        except Exception:
-            return []
-    ta, tb = touched(a["workspace_a"]), touched(a["workspace_b"])
-    return {"conflicts": sorted(set(ta) & set(tb))}
+    return flow.conflicts(a["workspace_a"], a["workspace_b"])
 
 
 # ------------------------------------------------------------------ wire
 
+def _call(params):
+    name, args = params.get("name"), params.get("arguments") or {}
+    try:
+        if name not in TOOLS:
+            raise ValueError(f"unknown tool {name}")
+        fn, schema, _desc = TOOLS[name]
+        missing = [k for k in schema["required"] if args.get(k) in (None, "")]
+        if missing:
+            raise ValueError(f"{name} needs: {', '.join(missing)}")
+        out, failed = fn(args), False
+    except Exception as raw:  # noqa: BLE001 - a failed tool must not end the server
+        e = as_forge_error(raw)
+        out, failed = {"error": e.code, "message": e.message, "hint": e.hint}, True
+    return {"content": [{"type": "text", "text": json.dumps(out, indent=2, default=str)}], "isError": failed}
+
+
 def handle(req):
-    method = req.get("method")
-    rid = req.get("id")
-    if method == "initialize":
-        return {"jsonrpc": "2.0", "id": rid, "result": {
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {"tools": {}},
-            "serverInfo": SERVER_INFO}}
-    if method == "ping":
-        return {"jsonrpc": "2.0", "id": rid, "result": {}}
-    if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": [
-            {"name": n, "description": d,
-             "inputSchema": s} for n, (fn, s, d) in sorted(TOOLS.items())]}}
-    if method == "tools/call":
-        params = req.get("params") or {}
-        name = params.get("name")
-        args = params.get("arguments") or {}
-        entry = TOOLS.get(name)
-        if not entry:
-            return {"jsonrpc": "2.0", "id": rid, "result": {
-                "content": [{"type": "text", "text": f"unknown tool {name}"}],
-                "isError": True}}
-        fn, _schema, _desc = entry
-        try:
-            out = fn(args)
-            return {"jsonrpc": "2.0", "id": rid, "result": {
-                "content": [{"type": "text", "text": _j(out)}],
-                "isError": False}}
-        except ForgeError as e:
-            return {"jsonrpc": "2.0", "id": rid, "result": {
-                "content": [{"type": "text",
-                             "text": _j({"error": e.code, "message": e.message,
-                                         "hint": e.hint})}],
-                "isError": True}}
-        except Exception as e:  # noqa: BLE001 - wire errors must not kill server
-            return {"jsonrpc": "2.0", "id": rid, "result": {
-                "content": [{"type": "text",
-                             "text": _j({"error": "SRF-INTERNAL",
-                                         "message": str(e)})}],
-                "isError": True}}
+    if not isinstance(req, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
+    method, rid = req.get("method"), req.get("id")
+    params = req["params"] if isinstance(req.get("params"), dict) else {}
     if rid is None:
         return None  # notification (e.g. notifications/initialized)
-    return {"jsonrpc": "2.0", "id": rid, "error":
-            {"code": -32601, "message": f"method not found: {method}"}}
+    if method == "initialize":
+        asked = params.get("protocolVersion")
+        result = {"protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
+                  "capabilities": {"tools": {}}, "serverInfo": SERVER_INFO}
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": [{"name": n, "description": d, "inputSchema": s}
+                            for n, (_fn, s, d) in sorted(TOOLS.items())]}
+    elif method == "tools/call":
+        result = _call(params)
+    else:
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"method not found: {method}"}}
+    return {"jsonrpc": "2.0", "id": rid, "result": result}
+
+
+def answer(line):
+    try:
+        req = json.loads(line)
+    except ValueError as e:
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"parse error: {e}"}}
+    if isinstance(req, list) and req:  # a batch (protocol 2025-03-26)
+        return [r for r in map(handle, req) if r is not None] or None
+    return handle(req)
 
 
 def main():
+    sys.stdin.reconfigure(encoding="utf-8")
     for line in sys.stdin:
-        line = line.strip()
-        if not line:
+        if not line.strip():
             continue
-        try:
-            req = json.loads(line)
-        except json.JSONDecodeError as e:
-            sys.stdout.write(json.dumps(
-                {"jsonrpc": "2.0", "id": None,
-                 "error": {"code": -32700, "message": f"parse error: {e}"}}) + "\n")
-            sys.stdout.flush()
-            continue
-        resp = handle(req)
+        resp = answer(line)
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()

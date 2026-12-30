@@ -3,13 +3,36 @@ import json
 import os
 import time
 
+from .. import __version__
+
 
 class ForgeError(Exception):
-    def __init__(self, code, message, hint=None):
+    """hint says how to fix it; next is a command to run (default: doctor)."""
+    def __init__(self, code, message, hint=None, next=None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.hint = hint
+        self.next = next or "srforge doctor --json"
+
+    def envelope(self):
+        return {"error": {"code": self.code, "message": self.message, "hint": self.hint},
+                "fix": self.hint or f"run: {self.next}", "next": self.next}
+
+
+def as_forge_error(e):
+    """Whatever went wrong, as the one error shape the CLI and the MCP server answer with."""
+    if isinstance(e, ForgeError):
+        return e
+    if isinstance(e, KeyError):
+        return ForgeError("SRF-DATA-002", f"not found: {e.args[0] if e.args else e}")
+    if isinstance(e, (ValueError, SyntaxError)):  # bad JSON, XML or packfile bytes
+        return ForgeError("SRF-DATA-001", str(e), hint="the file is damaged or not in the expected format")
+    if isinstance(e, OSError):
+        return ForgeError("SRF-DEP-001", f"cannot use a file or folder: {e}",
+                          hint="check that the path exists and is writable")
+    return ForgeError("SRF-INTERNAL", f"{type(e).__name__}: {e}",
+                      hint="this is a forge bug; please report it with the command you ran")
 
 
 class ExitCode:
@@ -42,7 +65,7 @@ def new_receipt(game, operation, workspace=None):
         "timestamp": now_iso(),
         "inputs": [],
         "tools": [],
-        "tool_versions": {},
+        "tool_versions": {"srforge": __version__},
         "input_hashes": {},
         "outputs": [],
         "output_hashes": {},

@@ -1,4 +1,4 @@
-"""VPP packfile v0x0A reader/writer (SRTT + SRIV .vpp_pc / .str2_pc).
+"""VPP packfile v0x0A reader/writer (Saints Row IV .vpp_pc / .str2_pc).
 
 Ported from ThomasJepp.SaintsRow Packfiles/Version0A (license: see
 THIRD-PARTY-NOTICES.md). Layout facts verified against that source:
@@ -10,7 +10,7 @@ header (0x28 bytes, u32 LE x10):
 entry (0x18 bytes x num_files at 0x28):
   filename_offset(u32) | pad u32 | start(u32) | size(u32) |
   compressed_size(u32) | flags(u16, bit0 compressed) | alignment(u16)
-then name block (relative offsets, 2-aligned), then data.
+then name block (each name + two NULs, 2-aligned), then data.
 
 Compressed+condensed archives are ONE zlib stream over all file payloads in
 order (sync-flush per file in the reference writer; we reproduce that so
@@ -91,7 +91,7 @@ class VppFile:
         # SRIV misc_tables.vpp_pc: 0x28+dir_size+filenames_size, zlib 78da
         # on the first byte - the C# writer's align(2) walk lands there too)
         self._payload = None
-        self._data_offset = names_base + self.filename_size
+        self.data_offset = names_base + self.filename_size
 
     @classmethod
     def list_entries(cls, path):
@@ -142,8 +142,8 @@ class VppFile:
     def read_entry(self, entry: VppEntry) -> bytes:
         if self.is_compressed and self.is_condensed:
             if self._payload is None:
-                blob = self.raw[self._data_offset:
-                                self._data_offset + self.compressed_data_size]
+                blob = self.raw[self.data_offset:
+                                self.data_offset + self.compressed_data_size]
                 # ponytail: tolerant inflate - vanilla streams can end without
                 # a clean Z_FINISH; exact-length check is the real gate
                 d = zlib.decompressobj()
@@ -158,15 +158,15 @@ class VppFile:
             # ponytail: vanilla streams aren't always cleanly terminated;
             # tolerant inflate + exact-length check
             d = zlib.decompressobj()
-            out = d.decompress(self.raw[self._data_offset + entry.start:
-                                        self._data_offset + entry.start
+            out = d.decompress(self.raw[self.data_offset + entry.start:
+                                        self.data_offset + entry.start
                                         + entry.compressed_size])
             out += d.flush()
             if len(out) != entry.size:
                 raise ValueError(f"entry {entry.name} inflate size mismatch")
             return out
-        return self.raw[self._data_offset + entry.start:
-                        self._data_offset + entry.start + entry.size]
+        return self.raw[self.data_offset + entry.start:
+                        self.data_offset + entry.start + entry.size]
 
     def get(self, name: str) -> bytes:
         low = name.lower()
@@ -192,12 +192,11 @@ def build_vpp(files: list[tuple[str, bytes]], condensed=True, compressed=True,
     names_blob = bytearray()
     fn_offsets = []
     for name, _ in files:
-        while len(names_blob) % 2:
-            names_blob.append(0)
+        # Two NULs, then 2-aligned, like the reference. Its reader walks the
+        # names in order, so one NUL less shifts every name after an odd one.
         fn_offsets.append(len(names_blob))
-        names_blob += name.encode("ascii") + b"\x00"
-        while len(names_blob) % 2:
-            names_blob.append(0)
+        names_blob += name.encode("ascii") + b"\x00\x00"
+        names_blob += b"\x00" * (len(names_blob) % 2)
     filename_size = len(names_blob)
 
     dir_size = 0x18 * n
@@ -217,7 +216,7 @@ def build_vpp(files: list[tuple[str, bytes]], condensed=True, compressed=True,
         e.alignment = 16 if condensed else 1
         if co is not None:
             chunk = co.compress(data) + co.flush(zlib.Z_SYNC_FLUSH)
-            e.start = file_start if is_str2 else file_start
+            e.start = file_start
             e.compressed_size = len(chunk)
             e.flags = 1
             payload += chunk
@@ -232,8 +231,8 @@ def build_vpp(files: list[tuple[str, bytes]], condensed=True, compressed=True,
             e.compressed_size = 0xFFFFFFFF
             e.start = file_start
             payload += data
-            pad = _align(e.size, 16) - e.size
-            payload += b"\x00" * pad
+            if i < n - 1:  # the last file is not padded
+                payload += b"\x00" * (_align(e.size, 16) - e.size)
             file_start += _align(e.size, 16)
             uncomp_total += _align(e.size, 16) if i < n - 1 else e.size
         else:
@@ -245,8 +244,7 @@ def build_vpp(files: list[tuple[str, bytes]], condensed=True, compressed=True,
         entries.append(e)
 
     if co is not None:
-        payload += co.flush()
-    comp_total = len(payload) if (compressed and condensed) else comp_total
+        payload += co.flush()  # like the reference, comp_total leaves these closing bytes out
 
     total_size = data_start + len(payload)
     header = bytearray(0x28)

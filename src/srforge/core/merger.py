@@ -27,6 +27,7 @@ def _swap(parent, old, new):
     """Put `new` where `old` was: a repeated tag is addressed by its position, so moving one to the
     end made the next edit hit the wrong block."""
     at = next(i for i, child in enumerate(parent) if child is old)
+    new.tail = old.tail
     del parent[at]
     parent.insert(at, new)
 
@@ -201,7 +202,7 @@ def merge_tables(vanilla_dir, mod_dirs, out_dir):
             raise ForgeError("SRF-MERGE-002",
                              f"{fname} failed validation post-merge: {probs}")
         out = os.path.join(out_dir, os.path.basename(fname))
-        open(out, "w", encoding="utf-8").write(base.tostring())
+        base.save(out)
         entry["written"] = out
         entry["records"] = len(base.records())
         report.append(entry)

@@ -1,41 +1,71 @@
-"""XTBL engine: parse / query / patch / diff with comment preservation.
+"""XTBL engine: parse / query / patch / diff, keeping everything an edit does not name.
 
-Saints Row XTBLs are XML with two conventions that break naive ElementTree:
-  - attributes carry the record identity (<Name>Foo</Name> as FIRST child)
-  - inline comments document fields and MUST survive round-trips
-We keep comments and formatting by parsing to a lightweight node tree.
+Saints Row XTBLs are XML in which a record's identity is its <Name> child and
+comments document the fields. The tree keeps comments, attributes and
+whitespace; the text around the root element (declaration, file comments) is
+kept as it is, because ElementTree drops it.
 """
 import xml.etree.ElementTree as ET
 import re
 
+_MISC = r"(?:\s|<!--.*?-->|<\?.*?\?>)*"
+_PROLOG = re.compile(_MISC, re.S)
+
 
 class Xtbl:
     def __init__(self, text=None):
-        self.comments_before_root = []
+        self.prolog = ""
+        self.epilog = "\n"
+        self.encoding = "utf-8"
+        self.newline = "\n"
         self.root = None
         if text is not None:
             self.parse(text)
 
     def parse(self, text: str):
-        # strip BOM
-        if text.startswith("\ufeff"):
-            text = text[1:]
-        # capture leading comments before <root...>
-        pre = re.match(r"^(.*?)<root\b", text, re.S | re.I)
-        if pre:
-            for m in re.finditer(r"<!--(.*?)-->", pre.group(1), re.S):
-                self.comments_before_root.append(m.group(1))
-        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+        text = text.removeprefix("\ufeff")
+        self.prolog = _PROLOG.match(text).group()
+        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))
         self.root = ET.fromstring(text, parser=parser)
+        after = re.search(rf"</{re.escape(self.root.tag)}\s*>({_MISC})\Z", text, re.S)
+        self.epilog = after.group(1) if after else "\n"
         return self
 
     @classmethod
     def load(cls, path):
-        with open(path, "r", encoding="utf-8") as f:
-            return cls(f.read())
+        """Read with the encoding the file declares; save() writes it back the same way."""
+        with open(path, "rb") as f:
+            raw = f.read()
+        declared = re.match(rb"(?:\xef\xbb\xbf)?\s*<\?xml[^>]*?encoding=[\"']([\w.-]+)[\"']", raw)
+        encoding = declared.group(1).decode("ascii") if declared else "utf-8"
+        if raw.startswith(b"\xef\xbb\xbf"):
+            encoding = "utf-8-sig"
+        elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            encoding = "utf-16"
+        try:
+            text = raw.decode(encoding)
+        except LookupError:
+            raise ValueError(f"{path}: unknown text encoding {encoding!r}")
+        x = cls(text.replace("\r\n", "\n"))
+        x.encoding = encoding
+        x.newline = "\r\n" if "\r\n" in text else "\n"
+        return x
 
     def tostring(self) -> str:
-        return _serialize(self.root)
+        return self.prolog + ET.tostring(self.root, encoding="unicode") + self.epilog
+
+    def save(self, path):
+        """Write the table, but only if what is written reads back as the same table."""
+        text = self.tostring()
+        try:
+            same = _shape(Xtbl(text).root) == _shape(self.root)
+        except ET.ParseError as e:
+            raise ValueError(f"the edited table is not valid XML ({e}); nothing was written")
+        if not same:
+            raise ValueError("the edited table does not read back as it was written; nothing was written")
+        data = text.replace("\n", self.newline).encode(self.encoding)
+        with open(path, "wb") as f:
+            f.write(data)
 
     def records(self):
         """Record elements. Real XTBLs use two layouts:
@@ -132,9 +162,9 @@ class Xtbl:
             else:
                 seen[key] = i
         try:
-            self.tostring()
-        except Exception as e:
-            problems.append({"code": "SRF-XTBL-E03", "message": f"re-serialization failed: {e}"})
+            Xtbl(self.tostring())
+        except (ET.ParseError, ValueError, TypeError) as e:
+            problems.append({"code": "SRF-XTBL-E03", "message": f"the table does not read back: {e}"})
         return problems
 
 
@@ -218,40 +248,8 @@ def _fmt_value(old_text, new_value):
     return str(new_value)
 
 
-def _serialize(elem) -> str:
-    parts = [_ser_rec(elem, 0)]
-    return "".join(parts)
-
-
-def _ser_rec(e, depth, lead=None) -> str:
-    pad = "\t" * depth
-    head = _esc(lead) if lead else ""
-    inner = []
-    for node in e:
-        if not isinstance(node.tag, str):  # Comment
-            comment_text = self_text(node)
-            inner.append(f"<!--{comment_text}-->")
-        else:
-            node_lead = (node.text or "").strip()
-            if len(node):
-                inner.append(_ser_rec(node, depth + 1, lead=node_lead or None))
-            elif node_lead:
-                inner.append(f"{pad}\t<{node.tag}>{_esc(node_lead)}</{node.tag}>")
-            else:
-                inner.append(f"{pad}\t<{node.tag} />")
-    body = "\n" + "\n".join(inner) + ("\n" + pad if inner else "")
-    attrs = "".join(f' {k}="{v}"' for k, v in e.attrib.items())
-    return f"{pad}<{e.tag}{attrs}>{head}{body}</{e.tag}>"
-
-
-def self_text(comment_node) -> str:
-    # ElementTree stores comment payload on .tail? No - it keeps it via
-    # 'comment' function target; safest is attrib-free node text trick:
-    return getattr(comment_node, "text", "") or ""
-
-
-def _esc(s):
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+def _shape(e):
+    return (e.tag, e.attrib, e.text or "", [(_shape(c), c.tail or "") for c in e])
 
 
 if __name__ == "__main__":
@@ -273,7 +271,7 @@ if __name__ == "__main__":
     x.multiply_field("Pump Shotgun", "Weapon/Damage", 1.25)
     x.set_field("Pump Shotgun", "Weapon/Impulse", 420)
     out = x.tostring()
-    assert "<!--dmg-->" in out.replace(" ", "") and "<!--topcomment-->" in out.replace(" ", ""), "comments lost!"
+    assert out.startswith('<?xml version="1.0"?>') and "<!-- dmg -->" in out and "<!-- top comment -->" in out
     y = Xtbl(out)
     d = semantic_diff(Xtbl(sample), y)
     kinds = {(c["type"], c["record"]) for c in d}

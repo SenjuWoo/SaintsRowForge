@@ -32,7 +32,7 @@ class ToolBroker:
         t = self.tool(name)
         if not t:
             raise FileNotFoundError(
-                f"tool '{name}' not in vault manifest (run srforge deps acquire)")
+                f"tool '{name}' not in vault manifest (put its download into Inbox and run: srforge deps import)")
         if not t.get("source") or not t.get("sha256"):
             raise PermissionError(f"tool '{name}' has no pinned provenance; refusing to run")
         exe = os.path.join(t.get("dir", ""), t.get("exe", ""))

@@ -5,8 +5,7 @@ without redistributing game assets.
 import os
 import struct
 
-from srforge.formats import vpp
-from srforge.formats.crc import crc_volition
+from srforge.formats.packfile import write_packfile
 
 
 def make_xtbl(records):
@@ -70,7 +69,8 @@ def make_asm(version, containers):
 
 
 def make_fixture_game(root, game="sriv"):
-    """Creates <root>/games/<game>/ with a base vpp + patch vpp + loose file."""
+    """Creates <root>/games/<game>/ with a base vpp + patch vpp + loose file, in the game's own
+    packfile version (v06 for srtt, v0A for sriv)."""
     gdir = os.path.join(root, "games", game)
     os.makedirs(gdir, exist_ok=True)
 
@@ -80,16 +80,17 @@ def make_fixture_game(root, game="sriv"):
         ("SMG", {"Weapon": {"Damage": "30", "Clip_Size": "40"}}),
     ]).encode()
     base = os.path.join(gdir, "tables.vpp_pc")
-    vpp.write_packfile(base, {"weapons.xtbl": weapons_vanilla},
-                       condensed=True, compressed=True)
+    items = make_xtbl([("Hat", {"Price": "100"}), ("Coat", {"Price": "250"})]).encode()
+    write_packfile(game, base, {"weapons.xtbl": weapons_vanilla, "items.xtbl": items},
+                   condensed=True, compressed=True)
 
     patch_weapons = make_xtbl([
         ("Pump Shotgun", {"Weapon": {"Damage": "85", "Impulse": "240"}}),
         ("SMG", {"Weapon": {"Damage": "33", "Clip_Size": "45"}}),  # patched row
     ]).encode()
     patch = os.path.join(gdir, "patch_compressed.vpp_pc")
-    vpp.write_packfile(patch, {"weapons.xtbl": patch_weapons},
-                       condensed=True, compressed=True)
+    write_packfile(game, patch, {"weapons.xtbl": patch_weapons},
+                   condensed=True, compressed=True)
 
     loose = os.path.join(gdir, "readme.txt")
     open(loose, "w").write("fixture game")
@@ -99,8 +100,8 @@ def make_fixture_game(root, game="sriv"):
     sf = StringsFile()
     sf.strings[0x1234] = "Hello Steelport"
     misc = os.path.join(gdir, "misc.vpp_pc")
-    vpp.write_packfile(misc, {"test_le_strings.txt": sf.to_bytes()},
-                       condensed=False, compressed=False)
+    write_packfile(game, misc, {"test_le_strings.txt": sf.to_bytes()},
+                   condensed=False, compressed=False)
 
     return gdir
 

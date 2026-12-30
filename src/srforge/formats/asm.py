@@ -156,8 +156,8 @@ class AsmFile:
 
     def update_container_from_str2(self, container_name: str, str2_bytes: bytes):
         """Apply the reference BuildPackfile -asm update for one rebuilt str2."""
-        from .vpp import VppFile
-        pf = VppFile(str2_bytes)
+        from .packfile import parse_packfile
+        pf = parse_packfile(str2_bytes)
         if pf.num_files == 0:
             raise ValueError("rebuilt str2 has no entries")
         stem = container_name
@@ -166,10 +166,10 @@ class AsmFile:
         c = self.get_container(stem)
         if c is None:
             raise KeyError(f"container {container_name!r} not in asm")
-        # data start: header + dir + names (verified vs vanilla SRIV items
-        # .vpp_pc: 0x28 + 0x18*num_files + filename_size, e.g. 216)
-        c.packfile_base_offset = (0x28 + 0x18 * pf.num_files
-                                  + pf.filename_size)
+        # where the data starts: right after the names in v0A (verified vs
+        # vanilla SRIV items.vpp_pc, e.g. 216), 2048-aligned in v06 (Gibbed's
+        # UpdateASM writes the same DataOffset)
+        c.packfile_base_offset = pf.data_offset
         c.total_compressed_read_size = pf.compressed_data_size
         by_name = {e.name.lower(): e for e in pf.entries}
         updated = []

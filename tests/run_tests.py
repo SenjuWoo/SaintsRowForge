@@ -1,17 +1,22 @@
 """Full test suite: format round-trips, precedence, failure paths, E2E flow.
 Run: python tests/run_tests.py   (no pytest dependency needed)
 """
+import contextlib
+import hashlib
+import io
 import json
 import os
-import shutil
+import re
 import struct
+import subprocess
 import sys
 import tempfile
+import zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from srforge.formats import vpp, xtbl as xtbl_mod, strings, asm as asm_mod
+from srforge.formats import packfile, vpp, vpp06, xtbl as xtbl_mod, strings, asm as asm_mod
 from srforge.formats.crc import crc_volition
 from fixtures import make_fixture_game, make_xtbl, make_asm
 
@@ -241,7 +246,7 @@ def t_e2e_extract_patch_build_diff_receipt():
         modbuild.guard_scope(jobs, changes)
 
         out = os.path.join(ws, "package", "weapons.vpp_pc")
-        built = modbuild.build_package("sriv", os.path.join(ws, "working"), out)
+        modbuild.build_package("sriv", os.path.join(ws, "working"), ["weapons.xtbl"], out)
         assert os.path.isfile(out)
         pf = vpp.Packfile.from_file(out)
         assert [e.name for e in pf.files()] == ["weapons.xtbl"]
@@ -263,6 +268,14 @@ def t_scope_guard_fails_on_unexpected():
         raise AssertionError("guard should have failed")
     except ForgeError as e:
         assert "SRF-DIFF-001" in e.code
+    changes = [{"type": "field_changed", "record": "pump shotgun", "field": "Weapon[0]/Damage", "old": "1", "new": "2"}]
+    assert guard_scope(ops, changes)
+    changes.append({"type": "field_changed", "record": "pump shotgun", "field": "Weapon/Impulse", "old": "1", "new": "2"})
+    try:
+        guard_scope(ops, changes)
+        raise AssertionError("another field of the same record must fail too")
+    except ForgeError as e:
+        assert "Weapon/Impulse" in e.message and "Damage" not in e.message
 
 
 def _gun(a, b, clip):
@@ -364,59 +377,410 @@ def t_malformed_job_rejected():
         assert e.code == "SRF-JOB-002", e.code
 
 
+# ---------- through the CLI and the MCP server ----------
+
+@contextlib.contextmanager
+def forge(*games, **env):
+    """A temp forge home plus one fixture install per game; yields (run, root, {game: folder}).
+    run(*argv) returns (exit code, stdout as JSON when it is JSON)."""
+    import srforge_cli
+    root = tempfile.mkdtemp(prefix="srf cli_")  # with a space, as in real install paths
+    dirs = {g: make_fixture_game(root, g) for g in games}
+    keys = ("SRFORGE_GAME_SRIV", "SRFORGE_GAME_SRTT", "SRFORGE_HOME", "STEAM_LIBRARY")
+    saved = {k: os.environ.pop(k, None) for k in keys}
+    os.environ["SRFORGE_HOME"] = os.path.join(root, "home")
+    for g, d in dirs.items():
+        os.environ[f"SRFORGE_GAME_{g.upper()}"] = d
+    os.environ.update(env)
+
+    def run(*argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = srforge_cli.main(list(argv))
+        assert "Traceback" not in err.getvalue(), err.getvalue()
+        try:
+            return rc, json.loads(out.getvalue())
+        except ValueError:
+            return rc, out.getvalue() + err.getvalue()
+    try:
+        yield run, root, dirs
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+
+
+def _write_jobs(ws, *ops, name="jobs.json"):
+    with open(os.path.join(ws, "source", "jobs", name), "w", encoding="utf-8") as fh:
+        json.dump({"operations": list(ops)}, fh)
+
+
+SMG_50 = {"operation": "set", "file": "weapons.xtbl", "record": "SMG", "field": "Weapon/Damage", "value": 50}
+HAT_X2 = {"operation": "multiply", "file": "items.xtbl", "record": "Hat", "field": "Price", "value": 2}
+
+
+def _packed(path):
+    pf = packfile.open_packfile(path)
+    return {e.name: pf.read_entry(e).decode() for e in pf.files()}
+
+
+def _norm(p):
+    return os.path.normcase(os.path.normpath(p))
+
+
 def t_cli_env_override_per_game():
     """SRFORGE_GAME_SRIV must reach every CLI command (not just discover) and
     must not make SRTT look installed at the SRIV path."""
-    import contextlib
-    import io
-    import srforge_cli
-    root = tempfile.mkdtemp(prefix="srfcli_")
-    gdir = make_fixture_game(root)
-    saved = {k: os.environ.get(k) for k in
-             ("SRFORGE_GAME_SRIV", "SRFORGE_GAME_SRTT", "SRFORGE_HOME")}
-    os.environ["SRFORGE_GAME_SRIV"] = gdir
-    os.environ.pop("SRFORGE_GAME_SRTT", None)
-    os.environ["SRFORGE_HOME"] = os.path.join(root, "home")
-    srforge_cli.FORGE_ROOT = None
-
-    def run(argv):
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = srforge_cli.main(argv)
-        return rc, buf.getvalue()
-
-    norm = lambda p: os.path.normcase(os.path.normpath(p))
-    try:
-        rc, out = run(["discover", "--json"])
-        games = json.loads(out)["games"]
-        assert rc == 0 and norm(games["sriv"]["install_path"]) == norm(gdir), games
+    with forge("sriv") as (run, _root, dirs):
+        rc, out = run("discover", "--json")
+        games = out["games"]
+        assert rc == 0 and _norm(games["sriv"]["install_path"]) == _norm(dirs["sriv"]), games
         # a real Steam SRTT may exist on a dev box; it must never be the SRIV fixture
         if "srtt" in games:
-            assert norm(games["srtt"]["install_path"]) != norm(gdir), games
-
-        rc, out = run(["xtbl", "query", "--file", "weapons.xtbl", "--record", "SMG",
-                       "--field", "Weapon/Damage", "--game", "sriv", "--json"])
-        assert rc == 0 and json.loads(out)["value"] == "33", (rc, out)  # patch vpp wins
-
-        rc, out = run(["mod", "new", "EnvMod", "--game", "sriv", "--json"])
-        ws = json.loads(out)["workspace"]
-        jobs = os.path.join(ws, "source", "jobs")
-        os.makedirs(jobs, exist_ok=True)
-        with open(os.path.join(jobs, "w.json"), "w", encoding="utf-8") as fh:
-            json.dump({"operations": [{"operation": "set", "file": "weapons.xtbl",
-                                       "record": "SMG", "field": "Weapon/Damage",
-                                       "value": 50}]}, fh)
-        rc, out = run(["mod", "build", "--workspace", ws, "--json"])
-        res = json.loads(out)
-        assert rc == 0 and res["changed_fields"] == 1, (rc, out)
+            assert _norm(games["srtt"]["install_path"]) != _norm(dirs["sriv"]), games
+        rc, out = run("xtbl", "query", "--file", "weapons.xtbl", "--record", "SMG",
+                      "--field", "Weapon/Damage", "--game", "sriv", "--json")
+        assert rc == 0 and out["value"] == "33", (rc, out)  # patch vpp wins
+        ws = run("mod", "new", "EnvMod", "--game", "sriv", "--json")[1]["workspace"]
+        _write_jobs(ws, SMG_50)
+        rc, res = run("mod", "build", "--workspace", ws, "--json")
+        assert rc == 0 and res["changed_fields"] == 1, (rc, res)
         assert os.path.isfile(os.path.join(ws, "release", "weapons.vpp_pc"))
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        srforge_cli.FORGE_ROOT = None
+
+
+def t_every_command_for_both_games():
+    """asset search, query, extract, patch, diff, build and merge on each game's own packfile version."""
+    for game, version in (("srtt", 6), ("sriv", 0x0A)):
+        with forge(game) as (run, root, dirs):
+            def ok(*argv):
+                rc, out = run(*argv, "--json")
+                assert rc == 0, (game, argv, out)
+                return out
+            assert struct.unpack_from("<I", open(os.path.join(dirs[game], "tables.vpp_pc"), "rb").read(8), 4)[0] == version
+            assert "ready" in ok("doctor")["games"][game]["asset_index"]
+            hits = ok("asset", "find", "weapons", "--game", game)["matches"]
+            assert [os.path.basename(h["container"]) for h in hits] == ["patch_compressed.vpp_pc"], hits
+            assert ok("xtbl", "query", "--file", "weapons.xtbl", "--record", "SMG", "--field", "Weapon/Damage",
+                      "--game", game)["value"] == "33"
+            ws = ok("mod", "new", "M", "--game", game)["workspace"]
+            assert ok("asset", "extract", "--name", "items.xtbl", "--workspace", ws, "--game", game)["source"] == "tables.vpp_pc"
+            _write_jobs(ws, SMG_50)
+            assert ok("mod", "patch", "--workspace", ws)["patched"] == 1
+            assert ok("mod", "diff", "--workspace", ws)["changes"][0]["file"] == "weapons.xtbl"
+            package = ok("mod", "build", "--workspace", ws)["staged"][0]
+            assert struct.unpack_from("<I", open(package, "rb").read(8), 4)[0] == version
+            assert "<Damage>50</Damage>" in _packed(package)["weapons.xtbl"]
+            mods = []
+            for name, clip, damage in (("ModA", "45", "40"), ("ModB", "60", "33")):
+                mods.append(os.path.join(root, name))
+                os.makedirs(mods[-1])
+                with open(os.path.join(mods[-1], "weapons.xtbl"), "w", encoding="utf-8") as fh:
+                    fh.write(make_xtbl([("Pump Shotgun", {"Weapon": {"Damage": "85", "Impulse": "240"}}),
+                                        ("SMG", {"Weapon": {"Damage": damage, "Clip_Size": clip}}),
+                                        (f"{name} Gun", {"Weapon": {"Damage": "1"}})]))
+            merged = ok("merge", "--game", game, *mods)
+            assert merged["additions"] == 2 and merged["tables_merged"] == ["weapons.xtbl"], merged
+            text = _packed(os.path.join(merged["workspace"], "release", "weapons.vpp_pc"))["weapons.xtbl"]
+            assert "ModA Gun" in text and "ModB Gun" in text
+
+
+def t_v06_and_v0a_match_the_reference_writers():
+    """sha256 of what Gibbed's SR3 packer (v06, its banner in the runtime name fields zeroed) and
+    ThomasJepp's Version0A.Save wrote for these files. A round trip through our own reader cannot
+    see a wrong header field or a wrong alignment; this can."""
+    files = [("a.xtbl", b"<root/>"), ("big.bin", bytes(range(256)) * 40), ("odd1.txt", b"x" * 17), ("z.bin", b"tail")]
+    path = os.path.join(tempfile.mkdtemp(), "x.vpp_pc")
+    for game, condensed, want in (
+            ("srtt", False, "01c45d02fa5fa5a227ff3f31e3505a98dfaef507de35d44ab8677af1fef56755"),
+            ("srtt", True, "d24b4f927fde515c7641772361ad0335ae623d2a74642cc2cef405ae1cea058c"),
+            ("sriv", False, "e2e19e7f81aba24704a4c9b20106f5c1006ab84d66031ae5fb347141e206f677"),
+            ("sriv", True, "f77fd6008d712e343e51671a2d42823a7f79a30d5f9fb0fe49054299f8f3b873")):
+        packfile.write_packfile(game, path, files, condensed=condensed)
+        raw = open(path, "rb").read()
+        assert hashlib.sha256(raw).hexdigest() == want, (game, condensed)
+        if game == "srtt":
+            size, = struct.unpack_from("<I", raw, 0x158)
+            assert size == len(raw), "v06 file_size must be the whole packfile"
+
+
+def t_v06_compressed_modes():
+    files = [("a.xtbl", b"<root/>"), ("big.bin", b"abc" * 5000), ("c.xtbl", b"<c/>")]
+    path = os.path.join(tempfile.mkdtemp(), "x.vpp_pc")
+    for condensed in (False, True):
+        packfile.write_packfile("srtt", path, files, condensed=condensed, compressed=True)
+        pf = packfile.open_packfile(path)
+        assert [(e.name, pf.read_entry(e)) for e in pf.files()] == files
+        if not condensed:  # each blob starts on a 2048 boundary, where every reader looks for it
+            assert all(e.start % 2048 == 0 for e in pf.files())
+            assert zlib.decompress(pf.raw[pf.data_offset + 2048:][:pf.entries[1].compressed_size]) == files[1][1]
+    # Gibbed's packer never finishes the stream: cut our own closing bytes off
+    raw = bytearray(open(path, "rb").read())
+    struct.pack_into("<I", raw, 0x168, struct.unpack_from("<I", raw, 0x168)[0] - 6)
+    assert vpp06.Vpp06File(bytes(raw[:-6])).get("c.xtbl") == b"<c/>"
+
+
+def t_crc_keeps_raw_bytes():
+    assert crc_volition("ABC") == crc_volition("abc") != crc_volition(b"ABC")
+
+
+def t_asm_update_reads_v06():
+    path = os.path.join(tempfile.mkdtemp(), "c.str2_pc")
+    packfile.write_packfile("srtt", path, [("01.casm_pc", b"x" * 32)], condensed=True, compressed=True)
+    af = asm_mod.AsmFile.parse(make_asm(0x0B, [("c.str2_pc", 5)]))
+    c = af.update_container_sizes(path)
+    assert c.packfile_base_offset == 0x1800 and c.primitives[0].cpu_size == 32
+
+
+def t_installed_loose_file_does_not_become_the_original():
+    with forge("sriv") as (run, _root, dirs):
+        loose = os.path.join(dirs["sriv"], "weapons.xtbl")
+        with open(loose, "w", encoding="utf-8") as fh:
+            fh.write(make_xtbl([("SMG", {"Weapon": {"Damage": "999", "Clip_Size": "45"}})]))
+        os.makedirs(os.path.join(dirs["sriv"], "backup"))
+        with open(os.path.join(dirs["sriv"], "backup", "items.xtbl"), "w") as fh:
+            fh.write("<root/>")  # not beside the exe: the game does not load it
+        origin = run("asset", "origin", "weapons.xtbl", "--game", "sriv")[1]
+        assert origin[0]["kind"] == "loose" and origin[0]["wins"] and not origin[1]["wins"], origin
+        assert run("asset", "origin", "items.xtbl", "--game", "sriv")[1][0]["kind"] == "vpp"
+        query = ["xtbl", "query", "--file", "weapons.xtbl", "--record", "SMG", "--field", "Weapon/Damage",
+                 "--game", "sriv", "--json"]
+        rc, out = run(*query)
+        assert rc == 0 and out["value"] == "33" and loose in out["warning"], out
+        assert run(*query, "--installed")[1]["value"] == "999"
+        ws = run("mod", "new", "L", "--game", "sriv", "--json")[1]["workspace"]
+        _write_jobs(ws, SMG_50)
+        rc, out = run("mod", "patch", "--workspace", ws, "--json")
+        assert rc == 0 and out["results"][0]["old"] == "33" and loose in out["warnings"][0], out
+        rc, out = run("mod", "build", "--workspace", ws, "--json")
+        assert rc == 0 and loose in open(out["install_guide"], encoding="utf-8").read(), out
+        assert run("doctor", "--json")[1]["games"]["sriv"]["loose_overrides"] == ["weapons.xtbl"]
+        with open(os.path.join(dirs["sriv"], "new.xtbl"), "w") as fh:
+            fh.write("<root/>")
+        rc, out = run("xtbl", "query", "--file", "new.xtbl", "--record", "x", "--game", "sriv", "--json")
+        assert rc == 3 and out["error"]["code"] == "SRF-IDX-002", out
+
+
+def t_each_package_holds_its_own_table():
+    with forge("sriv") as (run, _root, dirs):
+        ws = run("mod", "new", "Two", "--game", "sriv", "--json")[1]["workspace"]
+        _write_jobs(ws, SMG_50, HAT_X2)
+        rc, out = run("mod", "build", "--workspace", ws, "--json")
+        assert rc == 0, out
+        rel = os.path.join(ws, "release")
+        assert sorted(os.listdir(rel)) == ["INSTALL.txt", "items.vpp_pc", "loose", "weapons.vpp_pc"]
+        assert list(_packed(os.path.join(rel, "items.vpp_pc"))) == ["items.xtbl"]
+        assert list(_packed(os.path.join(rel, "weapons.vpp_pc"))) == ["weapons.xtbl"]
+        # the loose tables are what the guides say the game loads
+        assert sorted(os.listdir(os.path.join(rel, "loose"))) == ["items.xtbl", "weapons.xtbl"]
+        assert "<Price>200</Price>" in open(os.path.join(rel, "loose", "items.xtbl"), encoding="utf-8").read()
+        guide = open(os.path.join(rel, "INSTALL.txt"), encoding="utf-8").read()
+        assert dirs["sriv"] in guide and "items.xtbl" in guide and "not been tested in the game" in guide
+        receipt = json.load(open(out["receipt"], encoding="utf-8"))
+        assert set(receipt["output_hashes"]) == {"items.vpp_pc", "weapons.vpp_pc", "loose/items.xtbl", "loose/weapons.xtbl"}
+        # a table that leaves the jobs leaves release/ with the next build
+        _write_jobs(ws, HAT_X2)
+        os.remove(os.path.join(ws, "working", "weapons.xtbl"))
+        assert run("mod", "build", "--workspace", ws, "--json")[0] == 0
+        assert os.listdir(os.path.join(rel, "loose")) == ["items.xtbl"] and "weapons.vpp_pc" not in os.listdir(rel)
+
+
+def t_named_folder_beats_steam_and_edition_is_shown():
+    with forge("sriv") as (run, root, dirs):
+        steam = os.path.join(root, "steamlib")
+        copy = os.path.join(steam, "steamapps", "common", "Saints Row IV")
+        os.makedirs(copy)
+        os.environ["STEAM_LIBRARY"] = steam
+        det = run("discover", "--json")[1]["games"]["sriv"]
+        assert _norm(det["install_path"]) == _norm(dirs["sriv"]) and det["found_by"] == "SRFORGE_GAME_SRIV", det
+
+        def report():
+            return run("doctor", "--json")[1]["games"]["sriv"]
+        assert report()["edition"] == "unknown" and "not known" in report()["warnings"][0]
+        open(os.path.join(dirs["sriv"], "SaintsRowIV.exe"), "w").close()
+        assert report()["edition"] == "legacy" and not report()["warnings"]
+        open(os.path.join(dirs["sriv"], "sr_hv.exe"), "w").close()
+        assert report()["edition"] == "re-elected" and "sriv_legacy" in report()["warnings"][0]
+
+        os.environ["SRFORGE_GAME_SRIV"] = os.path.join(root, "gone")  # wrong folder: say so, do not use Steam's
+        rc, out = run("asset", "find", "weapons", "--game", "sriv", "--json")
+        assert rc == 3 and out["error"]["code"] == "SRF-GAME-003", out
+        assert not report()["found"] and "does not exist" in report()["warnings"][0]
+        del os.environ["SRFORGE_GAME_SRIV"]
+        det = run("discover", "--json")[1]["games"]["sriv"]
+        assert det["source"] == "steam" and _norm(det["install_path"]) == _norm(copy), det
+
+
+def t_errors_are_one_envelope():
+    with forge("sriv") as (run, root, _dirs):
+        ws = run("mod", "new", "E", "--game", "sriv", "--json")[1]["workspace"]
+        bad = os.path.join(root, "bad.xtbl")
+        with open(bad, "w") as fh:
+            fh.write("<root><a></root>")
+        cases = [
+            (3, "SRF-WS-002", ["mod", "patch", "--workspace", os.path.join(root, "nope")]),
+            (3, "SRF-WS-002", ["mod", "diff", "--workspace", os.path.join(root, "nope")]),
+            (2, "SRF-JOB-008", ["mod", "patch", "--workspace", ws]),
+            (2, "SRF-JOB-008", ["mod", "build", "--workspace", ws]),
+            (2, "SRF-WS-004", ["mod", "new"]),
+            (2, "SRF-WS-004", ["mod", "new", "../outside", "--game", "sriv"]),
+            (3, "SRF-GAME-001", ["mod", "new", "NoGame"]),
+            (2, "SRF-CLI-002", ["mod", "patch"]),
+            (2, "SRF-CLI-002", ["mod", "explode"]),
+            (2, "SRF-CLI-002", ["asset", "find", "--game", "sriv"]),
+            (3, "SRF-IDX-001", ["asset", "origin", "nope.xtbl", "--game", "sriv"]),
+            (2, "SRF-XTBL-E05", ["xtbl", "query", "--file", "weapons.xtbl", "--record", "SMG", "--field", "Damage",
+                                 "--game", "sriv"]),
+            (2, "SRF-DATA-001", ["xtbl", "query", "--file", bad, "--record", "x"]),
+            (4, "SRF-DEP-001", ["xtbl", "query", "--file", bad + "x", "--record", "x"]),
+            (2, "SRF-MERGE-004", ["merge", "--game", "sriv", root, os.path.join(root, "nope")]),
+        ]
+        for rc_want, code, argv in cases:
+            rc, out = run(*argv, "--json")
+            assert (rc, out["error"]["code"]) == (rc_want, code), (argv, rc, out)
+            assert out["error"]["message"] and out["fix"] and out["next"], out
+        assert "Weapon/Damage" in run(*cases[11][2], "--json")[1]["fix"]
+        assert "SRF-WS-002" in run(*cases[0][2])[1]  # the same error in words without --json
+
+        def patch_code():
+            rc, out = run("mod", "patch", "--workspace", ws, "--json")
+            return rc, out["error"]["code"]
+        jobs = os.path.join(ws, "source", "jobs", "jobs.json")
+        for text, code in (("{ not json", "SRF-JOB-007"), ("[1, 2]", "SRF-JOB-001"),
+                           ('{"operations": 5}', "SRF-JOB-001"),
+                           ('[{"operation": "set", "file": "weapons.xtbl", "record": "SMG", "field": "Weapon/Damage"}]', "SRF-JOB-001"),
+                           ('[{"operation": "set", "file": "../weapons.xtbl", "record": "SMG", "field": "a", "value": 1}]', "SRF-JOB-001")):
+            with open(jobs, "w") as fh:
+                fh.write(text)
+            assert patch_code() == (2, code), (text, patch_code())
+        _write_jobs(ws, SMG_50)
+        assert run("mod", "diff", "--workspace", ws, "--json")[1]["error"]["code"] == "SRF-DIFF-002"
+
+
+def t_every_named_command_exists():
+    """Each `srforge ...` in a hint, the README or the agent guide must parse."""
+    import srforge_cli
+    repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    names = ("src", "mcp_server", "README.md", "AI-INTEGRATION.md", "START-HERE.bat", "AGENTS.md")
+    paths = []
+    for n in names:
+        full = os.path.join(repo, n)
+        paths += [full] if os.path.isfile(full) else [
+            os.path.join(r, f) for r, _d, fs in os.walk(full) for f in fs if f.endswith(".py")]
+    seen = 0
+    verbs = "discover|doctor|capabilities|asset|xtbl|project|mod|merge|deps"
+    for path in paths:
+        text = re.sub(r"(?m)^!\[.*$", "", open(path, encoding="utf-8").read())  # image captions are prose
+        text = re.sub(r"\^\n\s*", "", text)  # START-HERE.bat continues a line with ^
+        for m in re.finditer(rf"srforge ((?:{verbs})\b[^`\n]*)", text):
+            cmd = re.split(r"  +|[;|](?!\w)|\)|\"\"\"|'\s*(?:,|$)|\"\s*(?:,|\)|$)|\s\.\.\.|\s->|\.$", m[1])[0]
+            cmd = re.sub(r"\{[^}]*\}|<[^>]*>", "X", cmd.replace("{args.op}", "extract")).replace("\\|", "|").replace("^|", "|")
+            cmd = cmd.replace("--game X", "--game sriv").replace("srtt|sriv", "sriv")
+            words = [w.split("|")[0] for w in re.sub(r"[\"']", "", cmd).split()]
+            if words[0] == "asset" and len(words) == 2 or "/" in words[1:2]:
+                continue
+            try:
+                srforge_cli.build_parser().parse_args(words)
+            except Exception as e:
+                raise AssertionError(f"{os.path.basename(path)}: srforge {m[1]!r} -> {words}: {e}")
+            seen += 1
+    assert seen > 15, seen
+
+
+def t_table_round_trip_keeps_everything():
+    text = ('<?xml version="1.0" encoding="utf-8"?>\r\n<!-- file comment -->\r\n<root a="Bonnie &amp; Clyde">\r\n'
+            '\t<Table>\r\n\t\t<Weapon><!-- inner --><Name>Gun</Name><Clip unit="rounds">6</Clip><T>a &lt; b</T></Weapon>\r\n'
+            '\t</Table>\r\n</root>\r\n<!-- end -->\r\n')
+    path = os.path.join(tempfile.mkdtemp(), "t.xtbl")
+    for encoding in ("utf-8", "utf-8-sig", "windows-1252"):
+        source = text.replace("utf-8", encoding.replace("-sig", "")).replace("inner", "inn\u00e9r").encode(encoding)
+        with open(path, "wb") as fh:
+            fh.write(source)
+        x = xtbl_mod.Xtbl.load(path)
+        x.save(path)
+        assert open(path, "rb").read() == source, encoding
+        x.set_field("Gun", "Clip", 9)
+        x.save(path)
+        assert open(path, "rb").read() == source.replace(b">6<", b">9<"), encoding
+    x.set_field("Gun", "Clip", "\x00")
+    before = open(path, "rb").read()
+    try:
+        x.save(path)
+        raise AssertionError("invalid XML was written")
+    except ValueError:
+        assert x.validate() and open(path, "rb").read() == before
+
+
+def t_version_and_capabilities():
+    from srforge import __version__
+    cli = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "srforge_cli.py")
+    out = subprocess.run([sys.executable, cli, "--version"], capture_output=True, text=True)
+    assert out.returncode == 0 and out.stdout.split() == ["srforge", __version__], out
+    with forge() as (run, _root, _dirs):
+        caps = run("capabilities", "--json")[1]
+        assert caps["version"] == __version__ and {"mod", "merge", "capabilities"} <= set(caps["commands"])
+        # no command reaches these modules, so no row may call them native
+        for g in ("srtt", "sriv"):
+            for cap in ("strings.read", "strings.write", "lua.inspect", "asm.update", "str2.write"):
+                assert caps["capabilities"][g][cap]["status"] == "library_only", (g, cap)
+        assert "library_only" in run("capabilities", "--game", "srtt")[1]
+    log = os.path.join(os.path.dirname(cli), "..", "CHANGELOG.md")
+    if os.path.isfile(log):  # not part of an install
+        assert re.search(r"^## (\S+)", open(log, encoding="utf-8").read(), re.M)[1] == __version__
+
+
+def t_mcp_documented_order_over_stdio():
+    """AI-INTEGRATION.md's workflow through a real server process: patch without an extract step,
+    then diff and build, which must leave a package, loose tables and a receipt."""
+    from srforge import __version__
+    server = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mcp_server", "server.py")
+    with forge("srtt") as (_run, _root, _dirs):
+        proc = subprocess.Popen([sys.executable, server], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                text=True, encoding="utf-8")
+
+        def send(obj):
+            proc.stdin.write((obj if isinstance(obj, str) else json.dumps(obj)) + "\n")
+            proc.stdin.flush()
+
+        def ask(method, **params):
+            send({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+            return json.loads(proc.stdout.readline())["result"]
+
+        def call(tool, **args):
+            r = ask("tools/call", name=tool, arguments=args)
+            return r["isError"], json.loads(r["content"][0]["text"])
+        try:
+            for asked, want in (("2025-06-18", "2025-06-18"), ("2024-11-05", "2024-11-05"), ("1999-01-01", "2025-11-25")):
+                hello = ask("initialize", protocolVersion=asked, capabilities={}, clientInfo={"name": "t", "version": "1"})
+                assert hello["protocolVersion"] == want and hello["serverInfo"]["version"] == __version__, hello
+            send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            assert len(ask("tools/list")["tools"]) == 13
+            assert call("sr_doctor")[1]["games"]["srtt"]["found"]
+            assert call("sr_asset_search", game="srtt", pattern="weapons.xtbl")[1]["total_shown"] == 1
+            assert call("sr_xtbl_query", game="srtt", file="weapons.xtbl", record="SMG")[0] is False
+            ws = call("sr_project_new", name="McpMod", game="srtt")[1]["workspace"]
+            assert call("sr_mod_patch", workspace=ws) == (True, {**call("sr_mod_patch", workspace=ws)[1], "error": "SRF-JOB-008"})
+            _write_jobs(ws, SMG_50)
+            assert call("sr_mod_patch", workspace=ws)[1]["patched"] == 1
+            assert call("sr_mod_diff", workspace=ws)[1]["changed_fields"] == 1
+            failed, built = call("sr_mod_build", workspace=ws)
+            assert not failed and os.path.isfile(built["receipt"]), built
+            assert sorted(os.listdir(os.path.join(ws, "release"))) == ["INSTALL.txt", "loose", "weapons.vpp_pc"]
+            assert os.path.isfile(os.path.join(ws, "build-receipt.json"))
+            assert call("sr_conflicts", workspace_a=ws, workspace_b=ws)[1]["conflicts"] == ["weapons.xtbl"]
+            assert call("sr_conflicts", workspace_a=ws, workspace_b=ws + "x")[1]["error"] == "SRF-WS-002"
+            assert call("sr_mod_build")[1]["error"] == "SRF-DATA-001"  # missing argument
+            send("not json")
+            assert json.loads(proc.stdout.readline())["error"]["code"] == -32700
+            send('[{"jsonrpc": "2.0", "id": 7, "method": "ping"}, {"jsonrpc": "2.0", "method": "x"}]')
+            assert json.loads(proc.stdout.readline()) == [{"jsonrpc": "2.0", "id": 7, "result": {}}]
+            send('"a string"')
+            assert json.loads(proc.stdout.readline())["error"]["code"] == -32600
+            assert ask("ping") == {}
+        finally:
+            proc.stdin.close()
+            proc.stdout.close()
+            assert proc.wait(20) == 0
 
 
 if __name__ == "__main__":
@@ -442,6 +806,19 @@ if __name__ == "__main__":
     check("clone and remove without <Records>", t_clone_and_remove_in_a_table_without_records)
     check("malformed job rejected cleanly", t_malformed_job_rejected)
     check("CLI honours SRFORGE_GAME_<KEY> per game", t_cli_env_override_per_game)
+    check("every command for both games, v06 and v0A", t_every_command_for_both_games)
+    check("packfiles match the reference writers' bytes", t_v06_and_v0a_match_the_reference_writers)
+    check("v06 compressed modes and unfinished streams", t_v06_compressed_modes)
+    check("CRC keeps raw bytes as they are", t_crc_keeps_raw_bytes)
+    check("asm update reads a v06 str2", t_asm_update_reads_v06)
+    check("an installed loose file is not the original", t_installed_loose_file_does_not_become_the_original)
+    check("each package holds its own table; loose files staged", t_each_package_holds_its_own_table)
+    check("named folder beats Steam; edition shown", t_named_folder_beats_steam_and_edition_is_shown)
+    check("errors are one envelope with an exit code", t_errors_are_one_envelope)
+    check("every command a text names exists", t_every_named_command_exists)
+    check("table round trip keeps everything", t_table_round_trip_keeps_everything)
+    check("--version and capabilities", t_version_and_capabilities)
+    check("MCP: documented order over stdio", t_mcp_documented_order_over_stdio)
 
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
     sys.exit(1 if FAIL else 0)

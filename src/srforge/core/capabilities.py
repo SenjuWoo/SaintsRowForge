@@ -1,8 +1,9 @@
 """Capability registry: what each game adapter can actually do.
 
-Statuses: native | external_verified | adapter | experimental |
+Statuses: native | library_only | external_verified | adapter | experimental |
 read_only | manual | unsupported
-Never claim a capability without evidence; doctor reads from here.
+library_only: the code and its unit tests are here, but no command or MCP tool
+reaches it. Never claim a capability without evidence; doctor reads from here.
 """
 from .receipts import ForgeError
 
@@ -10,18 +11,18 @@ from .receipts import ForgeError
 MATRIX = {
     "srtt": {
         "vpp.read":          {"status": "native"},
-        "vpp.write":         {"status": "native", "note": "v0x0A writer, cross-checked vs ThomasJepp reader"},
-        "str2.read":         {"status": "native"},
-        "str2.write":        {"status": "native"},
-        "asm.read":          {"status": "native"},
-        "asm.update":        {"status": "native", "note": "0x0B layout ported from reference implementation"},
-        "asm.update.external": {"status": "external_verified", "requires": ["thomasjepp"], "note": "Stream2.exe update"},
+        "vpp.write":         {"status": "native", "note": "v0x06; the same bytes as Gibbed's packer outside its banner, read back by ThomasJepp's reader"},
+        "str2.read":         {"status": "library_only"},
+        "str2.write":        {"status": "library_only", "note": "same writer as vpp.write"},
+        "asm.read":          {"status": "library_only"},
+        "asm.update":        {"status": "library_only", "note": "0x0B layout; data offset as in Gibbed's UpdateASM"},
+        "asm.update.external": {"status": "manual", "requires": ["thomasjepp"], "note": "Stream2.exe update; no command runs it"},
         "xtbl.parse":        {"status": "native"},
         "xtbl.patch":        {"status": "native"},
         "xtbl.diff":         {"status": "native"},
-        "lua.inspect":       {"status": "native", "note": "SR Lua dialect: static checks only"},
-        "strings.read":      {"status": "native"},
-        "strings.write":     {"status": "native"},
+        "lua.inspect":       {"status": "library_only", "note": "block-balance check only; it misjudges if ... end"},
+        "strings.read":      {"status": "library_only"},
+        "strings.write":     {"status": "library_only"},
         "peg.read":          {"status": "unsupported",
                                "note": "no PEG/CPEG parser in this build yet"},
         "mesh.export":       {"status": "manual", "requires": ["sriv-sdk-legacy"]},
@@ -29,18 +30,18 @@ MATRIX = {
     },
     "sriv": {
         "vpp.read":          {"status": "native"},
-        "vpp.write":         {"status": "native"},
-        "str2.read":         {"status": "native"},
-        "str2.write":        {"status": "native", "note": "condensed+compressed like reference builder"},
-        "asm.read":          {"status": "native"},
-        "asm.update":        {"status": "native"},
-        "asm.update.external": {"status": "external_verified", "requires": ["thomasjepp"]},
+        "vpp.write":         {"status": "native", "note": "v0x0A; the same bytes as ThomasJepp's writer"},
+        "str2.read":         {"status": "library_only"},
+        "str2.write":        {"status": "library_only", "note": "condensed+compressed like reference builder"},
+        "asm.read":          {"status": "library_only"},
+        "asm.update":        {"status": "library_only"},
+        "asm.update.external": {"status": "manual", "requires": ["thomasjepp"], "note": "Stream2.exe update; no command runs it"},
         "xtbl.parse":        {"status": "native"},
         "xtbl.patch":        {"status": "native"},
         "xtbl.diff":         {"status": "native"},
-        "lua.inspect":       {"status": "native", "note": "static checks only; runtime behavior unproven"},
-        "strings.read":      {"status": "native"},
-        "strings.write":     {"status": "native"},
+        "lua.inspect":       {"status": "library_only", "note": "block-balance check only; it misjudges if ... end"},
+        "strings.read":      {"status": "library_only"},
+        "strings.write":     {"status": "library_only"},
         "peg.read":          {"status": "unsupported",
                                "note": "no PEG/CPEG parser in this build yet"},
         "texture.convert":   {"status": "unsupported",

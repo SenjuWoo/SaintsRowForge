@@ -1,25 +1,27 @@
 """VPP version 0x06 (Saints Row: The Third PC) packfile reader/writer.
 
-Ported from ThomasJepp.SaintsRow Packfiles/Version06 (reader; its Save() is
-NotImplemented - writers in the wild are Gibbed's, which produce this exact
-layout, banner junk included in the unused 0x148-byte name area).
+The layout follows three sources that knowledge/SOURCES.json links:
+ThomasJepp.SaintsRow Packfiles/Version06 (reader only), Gibbed.Volition
+PackageFileV6 + PackerBase (reader and writer) and Volition's own
+file_formats.md in Kinzie's Toy Box.
 
-Layout facts (from Version06/Packfile.cs + PackfileFileData.cs):
-- header 0x17C bytes; Descriptor 0x51890ACE, Version 6 at +0x04
-- runtime junk (shortname/pathname) occupies 0x08..0x14B - ignored on read
-- Flags u32 @0x14C (Compressed=1, Condensed=2 - same values as 0x0A)
-- NumFiles@0x154, DirectorySize@0x15C, FilenamesSize@0x160,
-  DataSize@0x164, CompressedDataSize@0x168 (Sector/DirOff/FnOff/DataOff/
-  OpenCount exist but are console-era / zero on PC)
-- entry table at align2048(0x180) == 0x800; entries 0x18 bytes:
-  FilenameOffset u32, Sector u32, Start u32, Size u32,
-  CompressedSize u32, Parent u32
-- names at align2048(0x800 + DirectorySize), NUL-terminated ASCII,
-  addressed by FilenameOffset from names base
-- data at align2048(names_base + FilenamesSize)
-- no header checksum in v06
+- header 0x17C bytes in a 2048-byte block; descriptor 0x51890ACE, version 6
+- 0x008 short name (65 bytes) and 0x049 path (256 bytes): runtime fields
+- 0x14C flags (compressed=1, condensed=2) | 0x150 sector | 0x154 num_files |
+  0x158 file_size (the whole packfile) | 0x15C dir_size | 0x160 names_size |
+  0x164 data_size | 0x168 compressed_data_size (0xFFFFFFFF when not
+  compressed) | four runtime pointers, zero on disk
+- entries at 0x800, 0x18 bytes each: name offset, sector, start, size,
+  compressed_size (0xFFFFFFFF when not compressed), parent
+- names at align2048(0x800 + dir_size), NUL-terminated ASCII
+- data at align2048(names + names_size):
+    raw                    [file, padded to 2048]
+    condensed              [file, padded to 16]
+    compressed             [zlib(file), padded to 2048]
+    condensed + compressed one zlib stream over all files, sync flush per file
+  The last file is never padded, and data_size does not count its padding.
+- no header checksum
 """
-import os
 import struct
 import zlib
 
@@ -29,6 +31,7 @@ HEADER_SIZE = 0x17C
 ENTRIES_OFF = 0x800  # align2048(0x180)
 FLAG_COMPRESSED = 0x01
 FLAG_CONDENSED = 0x02
+NOT_COMPRESSED = 0xFFFFFFFF
 
 
 def _align(n, a):
@@ -53,6 +56,8 @@ class Vpp06Entry:
 class Vpp06File:
     def __init__(self, raw: bytes):
         self.raw = raw
+        if len(raw) < HEADER_SIZE:
+            raise ValueError("file too small to be a v06 packfile")
         (descriptor, version) = struct.unpack_from("<2I", raw, 0)
         if descriptor != DESCRIPTOR:
             raise ValueError("not a Volition packfile")
@@ -87,7 +92,7 @@ class Vpp06File:
             p = names_base + e.filename_offset
             end = raw.index(b"\x00", p)
             e.name = raw[p:end].decode("ascii", "replace")
-        self._data_offset = _align(names_base + self.filenames_size, 2048)
+        self.data_offset = _align(names_base + self.filenames_size, 2048)
         self._payload = None
 
     @classmethod
@@ -100,6 +105,8 @@ class Vpp06File:
         """Header + directory + names only; no payload inflation."""
         with open(path, "rb") as f:
             head = f.read(HEADER_SIZE)
+            if len(head) < HEADER_SIZE:
+                raise ValueError(f"too small to be a v06 packfile: {path}")
             (flags, _s, num_files, _p, dir_size, filenames_size,
              _ds, _cds, _do, _fo, _da, _oc) = struct.unpack_from("<12I", head,
                                                                  0x14C)
@@ -108,16 +115,22 @@ class Vpp06File:
         pf = cls(raw)
         return pf.entries
 
+    def files(self):
+        return self.entries
+
     def read_entry(self, entry: Vpp06Entry) -> bytes:
         if self.is_condensed and self.is_compressed:
             if self._payload is None:
-                blob = self.raw[self._data_offset:
-                                self._data_offset + self.compressed_data_size]
-                self._payload = zlib.decompress(blob)
-                if len(self._payload) != self.data_size:
+                blob = self.raw[self.data_offset:
+                                self.data_offset + self.compressed_data_size]
+                # Gibbed's packer (and some vanilla archives) sync-flush the
+                # stream and never finish it, so a strict decompress refuses it.
+                d = zlib.decompressobj()
+                self._payload = d.decompress(blob) + d.flush()
+                if len(self._payload) < self.data_size:
                     raise ValueError("decompressed size mismatch")
             return self._payload[entry.start:entry.start + entry.size]
-        off = self._data_offset + entry.start
+        off = self.data_offset + entry.start
         if self.is_compressed:
             # ponytail: vanilla v06 streams aren't always cleanly terminated;
             # tolerant inflate + exact-length check instead of strict
@@ -139,96 +152,45 @@ class Vpp06File:
 
 
 def write_vpp06(path, files, condensed=True, compressed=True):
-    """Build a v06 packfile. files: iterable[(name, bytes)].
+    """Build a v06 packfile. files: iterable[(name, bytes)]. Layout: see the module text."""
+    names, directory, body = bytearray(), bytearray(), bytearray()
+    stream = zlib.compressobj(9) if condensed and compressed else None
+    data_size = 0
+    for name, data in files:
+        if stream:
+            start = data_size
+            chunk = stream.compress(data) + stream.flush(zlib.Z_SYNC_FLUSH)
+            data_size += len(data)
+        else:
+            pad_to = 16 if condensed else 2048
+            body += b"\x00" * (-len(body) % pad_to)
+            start = len(body)
+            chunk = zlib.compress(data, 9) if compressed else data
+            data_size = _align(data_size, pad_to) + len(data)
+        body += chunk
+        directory += struct.pack("<6I", len(names), 0, start, len(data),
+                                 len(chunk) if compressed else NOT_COMPRESSED, 0)
+        names += name.encode("ascii") + b"\x00"
+    if stream:
+        body += stream.flush()
 
-    Modes mirror the 0x0A writer: condensed+compressed = one zlib stream;
-    compressed-only = per-entry zlib blobs aligned to 2048 (matches vanilla
-    SRTT misc_tables.vpp_pc layout); uncompressed = plain.
-    """
-    files = [(n, d) for n, d in files]
-    n = len(files)
-    dir_size = n * 0x18
-    name_blob = bytearray()
-    for name, _d in files:
-        name_blob += name.encode("ascii") + b"\x00"
-        while len(name_blob) % 2:
-            name_blob.append(0)
-    names_base = _align(ENTRIES_OFF + dir_size, 2048)
-    filenames_size = len(name_blob)
-    data_off = _align(names_base + filenames_size, 2048)
-
-    entries = []
-    body = bytearray()
-    if condensed and compressed:
-        co = zlib.compressobj(9, zlib.DEFLATED, 15)
-        running = 0
-        for name, data in files:
-            start = running
-            running += len(data)
-            body += co.compress(data)
-            body += co.flush(zlib.Z_SYNC_FLUSH)
-            entries.append((name, 0, start, len(data)))
-        body += co.flush(zlib.Z_FINISH)
-        comp_total = len(body)
-        entries = [(nm, fo, st, sz, 0xFFFFFFFF, 0xFFFFFFFF)
-                   for nm, fo, st, sz in entries]
-        flags = FLAG_COMPRESSED | FLAG_CONDENSED
-        data_size = running
-    elif compressed:
-        running = 0
-        for name, data in files:
-            blob = zlib.compress(data, 9)
-            pad = (-len(blob)) % 2048
-            entries.append((name, 0, running, len(data), len(blob),
-                            0xFFFFFFFF))
-            body += blob + b"\x00" * pad
-            running += len(blob) + pad
-        flags = FLAG_COMPRESSED
-        data_size = sum(sz for _, _, _, sz, _c, _p in entries)
-        comp_total = len(body)
-    else:
-        running = 0
-        for name, data in files:
-            pad = (-len(data)) % 16
-            entries.append((name, 0, running, len(data), 0xFFFFFFFF,
-                            0xFFFFFFFF))
-            body += data + b"\x00" * pad
-            running += len(data) + pad
-        flags = FLAG_CONDENSED if condensed else 0
-        data_size = sum(sz for _, _, _, sz, _c, _p in entries)
-        comp_total = len(body)
-
-    header = bytearray(HEADER_SIZE)
+    names_base = _align(ENTRIES_OFF + len(directory), 2048)
+    data_off = _align(names_base + len(names), 2048)
+    header = bytearray(ENTRIES_OFF)
     struct.pack_into("<2I", header, 0, DESCRIPTOR, VERSION)
-    struct.pack_into("<12I", header, 0x14C, flags, 0, n, 0,
-                     dir_size, filenames_size, data_size,
-                     comp_total if (flags & FLAG_COMPRESSED) else 0xFFFFFFFF,
-                     0, 0, 0, 0)
-    ent = bytearray()
-    for nm, _fo, start, size, csize, parent in entries:
-        fnoff = None
-        # compute filename offset within names blob
-        acc = 0
-        for nm2, _d in files:
-            if nm2 == nm:
-                fnoff = acc
-                break
-            acc += len(nm2.encode("ascii")) + 1
-            acc += acc % 2  # padding applied above keeps names 2-aligned
-        ent += struct.pack("<6I", fnoff, 0, start, size, csize, parent)
-    assert len(ent) == dir_size
-
+    struct.pack_into("<8I", header, 0x14C,
+                     (FLAG_COMPRESSED if compressed else 0) | (FLAG_CONDENSED if condensed else 0),
+                     0, len(directory) // 0x18, data_off + len(body), len(directory), len(names),
+                     data_size, len(body) if compressed else NOT_COMPRESSED)
     with open(path, "wb") as f:
         f.write(header)
-        f.write(b"\x00" * (ENTRIES_OFF - HEADER_SIZE))
-        f.write(ent)
-        f.write(b"\x00" * (names_base - ENTRIES_OFF - dir_size))
-        f.write(name_blob)
-        f.write(b"\x00" * (data_off - names_base - filenames_size))
-        f.write(bytes(body))
+        f.write(directory.ljust(names_base - ENTRIES_OFF, b"\x00"))
+        f.write(names.ljust(data_off - names_base, b"\x00"))
+        f.write(body)
 
 
 if __name__ == "__main__":
+    import os
     import tempfile
     payload = b"The quick brown fox" * 1000
     files = [("a.xtbl", b"<root/>"), ("big.bin", payload)]
