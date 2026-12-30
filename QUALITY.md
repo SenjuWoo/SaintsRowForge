@@ -5,7 +5,7 @@ tasks are finished; this file says whether the result is good. Re-assess after
 every release or any change that touches what is scored here.
 
 Version: 0.2.6
-Commit: 6185a5abcaed
+Commit: 4ac0786f7adf
 Date: 2026-12-30
 Assessor: maintainer session that wrote 0.2.6; local runs on Windows 11 with Python 3.14 and 3.12, no game installed
 Verdict: usable-with-gaps
