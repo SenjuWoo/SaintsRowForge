@@ -10,7 +10,7 @@ from .index import GameIndex
 from .receipts import (ForgeError, check, finish_receipt, new_receipt, save_receipt, sha256_file)
 from .workspace import forge_root, load_workspace, new_workspace
 from .. import __version__
-from ..formats.xtbl import Xtbl
+from ..formats.xtbl import Xtbl, text_of
 
 GAMES = ("srtt", "sriv")
 GAME_NAMES = {"srtt": "Saints Row: The Third", "sriv": "Saints Row IV"}
@@ -90,11 +90,12 @@ def query(game, table, record, field=None, installed=False):
                          hint="records are named by their <Name>")
     if field:
         try:
-            result["value"] = x.get_field(record, field).text or ""
+            result["value"] = text_of(x.get_field(record, field))
         except KeyError as e:
             raise ForgeError("SRF-XTBL-E05", e.args[0], hint=_paths_hint(rec, field))
     else:
-        result["fields"] = {c.tag: (c.text or "").strip() for c in rec if isinstance(c.tag, str) and not len(c)}
+        result["fields"] = {c.tag: text_of(c).strip() for c in rec
+                            if isinstance(c.tag, str) and not any(isinstance(g.tag, str) for g in c)}
     return result
 
 
@@ -149,43 +150,44 @@ def _dirs(ws):
     return os.path.join(ws, "extracted"), os.path.join(ws, "working")
 
 
-def extract(ws, refresh=True):
-    """Put the packed original of every table the jobs name into extracted/. With refresh=False
-    only the missing ones, so patch and build work without a separate extract step."""
+def extract(ws):
+    """Put the packed original of every table the jobs name into extracted/, replacing what is
+    there: patch, diff and build all start here, so nothing else can become the base."""
     game, ops = _workspace_jobs(ws)
     extracted, _ = _dirs(ws)
     files = sorted({op["file"].lower() for op in ops})
-    todo = [f for f in files if refresh or not os.path.isfile(os.path.join(extracted, f))]
     try:
         idx = index_for(game)
-    except ForgeError:
-        if todo:
+    except ForgeError as e:
+        if not all(os.path.isfile(os.path.join(extracted, f)) for f in files):
             raise
-        idx = None  # everything is extracted already; the game is not needed
-    done = [modbuild.extract_to(idx, f, extracted) for f in todo]
-    warnings = [modbuild.override_warning(idx.override(f)) for f in files if idx and idx.override(f)]
-    return {"game": game, "ops": ops, "files": files, "extracted": done, "warnings": warnings,
-            "install": idx.install if idx else None}
+        return {"game": game, "ops": ops, "files": files, "extracted": [], "install": None,
+                "warnings": [f"{e.message}. The tables already in extracted/ were used and could not be "
+                             "checked against the game's packed originals"]}
+    done = [modbuild.extract_to(idx, f, extracted) for f in files]
+    return {"game": game, "ops": ops, "files": files, "extracted": done, "install": idx.install,
+            "warnings": [d["warning"] for d in done if "warning" in d]}
 
 
 def patch(ws):
-    """Extract what is missing, then apply every job to working/."""
-    job = extract(ws, refresh=False)
+    """Extract the originals, then apply every job to working/."""
+    job = extract(ws)
     results = modbuild.apply_ops(job["ops"], *_dirs(ws))
     return {"patched": len(results), "results": results, "warnings": job["warnings"]}
 
 
 def diff(ws):
     """Semantic diff of working/ against the originals, held to what the jobs name."""
-    _, ops = _workspace_jobs(ws)
+    _workspace_jobs(ws)
     extracted, working = _dirs(ws)
     if not os.path.isdir(working) or not os.listdir(working):
         raise ForgeError("SRF-DIFF-002", "nothing is patched yet",
                          hint="run patch first", next=f'srforge mod patch --workspace "{ws}" --json')
+    job = extract(ws)
     changes = modbuild.semantic_diff_report(extracted, working)
-    modbuild.guard_scope(ops, changes)
+    modbuild.guard_scope(job["ops"], changes)
     _write_diff(ws, changes)
-    return {"changed_fields": len(changes), "changes": changes}
+    return {"changed_fields": len(changes), "changes": changes, "warnings": job["warnings"]}
 
 
 def _write_diff(ws, changes):
@@ -255,8 +257,8 @@ def _edition_warning(game, install):
 
 
 def build(ws):
-    """Extract if needed, patch, diff, scope guard, package, stage release/, write the receipt."""
-    job = extract(ws, refresh=False)
+    """Extract, patch, diff, scope guard, package, stage release/, write the receipt."""
+    job = extract(ws)
     game, ops, files = job["game"], job["ops"], job["files"]
     extracted, working = _dirs(ws)
     receipt = new_receipt(game, "mod.build", ws)
@@ -294,13 +296,26 @@ def merge(game, mods):
     mods = [os.path.abspath(m) for m in mods]
     idx = index_for(game)
     tables = sorted(merger.find_tables(mods))
+    if not tables:
+        raise ForgeError("SRF-MERGE-005", f"no .xtbl table in: {', '.join(mods)}",
+                         hint="give the folders that hold the mods' .xtbl files; unpack a mod's archive first")
     for f in tables:
         idx.vanilla(f)  # a table without an original fails here, before a workspace exists
     ws = workspace_new("merge-" + os.path.basename(mods[-1]), game)
+    try:
+        return _merge_into(ws, game, mods, tables, idx)
+    except BaseException:
+        shutil.rmtree(ws, ignore_errors=True)  # made a moment ago; left behind it would block the retry
+        raise
+
+
+def _merge_into(ws, game, mods, tables, idx):
     vanilla = os.path.join(ws, "vanilla")
     for f in tables:
         modbuild.extract_to(idx, f, vanilla)
-    warnings = ([modbuild.override_warning(idx.override(f)) for f in tables if idx.override(f)]
+    warnings = ([f"no .xtbl table in {m}, so it adds nothing to the merge" for m in mods
+                 if not merger.find_tables([m])]
+                + [modbuild.override_warning(idx.override(f)) for f in tables if idx.override(f)]
                 + _edition_warning(game, idx.install))
     report = merger.merge_tables(vanilla, mods, _dirs(ws)[1])
     merged = [e for e in report if e.get("written")]

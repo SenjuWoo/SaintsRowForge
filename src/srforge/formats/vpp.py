@@ -27,6 +27,12 @@ FLAG_COMPRESSED = 0x01
 FLAG_CONDENSED = 0x02
 
 
+def whole(entry, data):
+    if len(data) != entry.size:
+        raise ValueError(f"packfile is cut off: {entry.name} has {len(data)} of {entry.size} bytes")
+    return data
+
+
 class VppEntry:
     __slots__ = ("name", "start", "size", "compressed_size", "flags",
                  "alignment", "filename_offset")
@@ -153,7 +159,7 @@ class VppFile:
                 # items.vpp_pc str2s, -5B; reference C# Read() tolerates it
                 # silently) - record it, gate real reads by bounds instead
                 self.payload_truncated = len(self._payload) < self.data_size
-            return self._payload[entry.start:entry.start + entry.size]
+            return whole(entry, self._payload[entry.start:entry.start + entry.size])
         if entry.flags & 0x01:  # individually compressed entry
             # ponytail: vanilla streams aren't always cleanly terminated;
             # tolerant inflate + exact-length check
@@ -165,8 +171,8 @@ class VppFile:
             if len(out) != entry.size:
                 raise ValueError(f"entry {entry.name} inflate size mismatch")
             return out
-        return self.raw[self.data_offset + entry.start:
-                        self.data_offset + entry.start + entry.size]
+        start = self.data_offset + entry.start
+        return whole(entry, self.raw[start:start + entry.size])
 
     def get(self, name: str) -> bytes:
         low = name.lower()

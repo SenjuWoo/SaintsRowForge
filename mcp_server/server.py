@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from srforge import __version__
 from srforge.core import capabilities, flow, modbuild
-from srforge.core.receipts import as_forge_error
+from srforge.core.receipts import ForgeError, as_forge_error
 
 # Revisions that open with initialize; newest first. The server only offers tools with text
 # results, which is the same in all of them.
@@ -74,10 +74,10 @@ def sr_knowledge_search(a):
     return {"results": (r.stdout + r.stderr)[-4000:]}
 
 
-@tool("sr_asset_search", {"game": GAME, "pattern": TEXT, "limit": {"type": "integer"}}, ["game", "pattern"],
+@tool("sr_asset_search", {"game": GAME, "pattern": TEXT, "limit": {"type": "integer", "minimum": 1}}, ["game", "pattern"],
       "Find game files by a part of their name; shows the copy the game uses.")
 def sr_asset_search(a):
-    hits = flow.index_for(a["game"]).search(a["pattern"], int(a.get("limit", 50)))
+    hits = flow.index_for(a["game"]).search(a["pattern"], a.get("limit", 50))
     return {"matches": hits, "total_shown": len(hits)}
 
 
@@ -136,16 +136,37 @@ def sr_conflicts(a):
 
 # ------------------------------------------------------------------ wire
 
+TYPES = {"string": str, "integer": int, "boolean": bool}
+
+
+def _checked(name, args):
+    """The arguments a tool's schema allows, or a ForgeError that names what is wrong."""
+    if not isinstance(name, str) or name not in TOOLS:
+        raise ForgeError("SRF-MCP-001", f"unknown tool {name!r}", hint="call tools/list for the tool names")
+    if not isinstance(args, dict):
+        raise ForgeError("SRF-MCP-001", f"{name}: arguments must be an object")
+    schema = TOOLS[name][1]
+    args = {k: v for k, v in args.items() if v is not None}
+    wrong = [f"{k} is missing" for k in schema["required"] if args.get(k, "") == ""]
+    for k, v in args.items():
+        rule = schema["properties"].get(k, {})
+        if "type" not in rule:
+            continue  # an extra argument is ignored
+        if not isinstance(v, TYPES[rule["type"]]) or isinstance(v, bool) != (rule["type"] == "boolean"):
+            wrong.append(f"{k} must be of type {rule['type']}")
+        elif "enum" in rule and v != "" and v not in rule["enum"]:
+            wrong.append(f"{k} must be one of {', '.join(rule['enum'])}")
+        elif "minimum" in rule and v < rule["minimum"]:
+            wrong.append(f"{k} must be at least {rule['minimum']}")
+    if wrong:
+        raise ForgeError("SRF-MCP-001", f"{name}: {'; '.join(wrong)}", hint="tools/list shows each tool's arguments")
+    return args
+
+
 def _call(params):
-    name, args = params.get("name"), params.get("arguments") or {}
     try:
-        if name not in TOOLS:
-            raise ValueError(f"unknown tool {name}")
-        fn, schema, _desc = TOOLS[name]
-        missing = [k for k in schema["required"] if args.get(k) in (None, "")]
-        if missing:
-            raise ValueError(f"{name} needs: {', '.join(missing)}")
-        out, failed = fn(args), False
+        args = _checked(params.get("name"), params.get("arguments") or {})
+        out, failed = TOOLS[params["name"]][0](args), False
     except Exception as raw:  # noqa: BLE001 - a failed tool must not end the server
         e = as_forge_error(raw)
         out, failed = {"error": e.code, "message": e.message, "hint": e.hint}, True
@@ -177,8 +198,8 @@ def handle(req):
 
 def answer(line):
     try:
-        req = json.loads(line)
-    except ValueError as e:
+        req = json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError) as e:  # a bad byte counts as a parse error too
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"parse error: {e}"}}
     if isinstance(req, list) and req:  # a batch (protocol 2025-03-26)
         return [r for r in map(handle, req) if r is not None] or None
@@ -186,8 +207,7 @@ def answer(line):
 
 
 def main():
-    sys.stdin.reconfigure(encoding="utf-8")
-    for line in sys.stdin:
+    for line in sys.stdin.buffer:  # bytes: MCP is UTF-8 whatever the console's code page is
         if not line.strip():
             continue
         resp = answer(line)

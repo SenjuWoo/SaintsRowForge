@@ -1,7 +1,9 @@
 """Core types: errors, receipts, evidence levels."""
 import json
 import os
+import struct
 import time
+import zlib
 
 from .. import __version__
 
@@ -26,7 +28,7 @@ def as_forge_error(e):
         return e
     if isinstance(e, KeyError):
         return ForgeError("SRF-DATA-002", f"not found: {e.args[0] if e.args else e}")
-    if isinstance(e, (ValueError, SyntaxError)):  # bad JSON, XML or packfile bytes
+    if isinstance(e, (ValueError, SyntaxError, struct.error, zlib.error)):  # bad JSON, XML or packfile bytes
         return ForgeError("SRF-DATA-001", str(e), hint="the file is damaged or not in the expected format")
     if isinstance(e, OSError):
         return ForgeError("SRF-DEP-001", f"cannot use a file or folder: {e}",

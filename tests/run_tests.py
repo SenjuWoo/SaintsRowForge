@@ -585,6 +585,140 @@ def t_each_package_holds_its_own_table():
         assert os.listdir(os.path.join(rel, "loose")) == ["items.xtbl"] and "weapons.vpp_pc" not in os.listdir(rel)
 
 
+def t_installed_copy_never_becomes_the_base():
+    with forge("sriv") as (run, _root, dirs):
+        with open(os.path.join(dirs["sriv"], "weapons.xtbl"), "w", encoding="utf-8") as fh:
+            fh.write(make_xtbl([("Pump Shotgun", {"Weapon": {"Damage": "85", "Impulse": "777"}}),
+                                ("SMG", {"Weapon": {"Damage": "33", "Clip_Size": "45"}})]))
+        ws = run("mod", "new", "B", "--game", "sriv", "--json")[1]["workspace"]
+        _write_jobs(ws, SMG_50)
+        rc, out = run("asset", "extract", "--name", "weapons.xtbl", "--installed", "--workspace", ws, "--game", "sriv", "--json")
+        assert rc == 0 and out["path"] == os.path.join(ws, "installed", "weapons.xtbl"), out
+        os.makedirs(os.path.join(ws, "extracted"), exist_ok=True)
+        with open(out["path"], "rb") as src, open(os.path.join(ws, "extracted", "weapons.xtbl"), "wb") as dst:
+            dst.write(src.read())  # what the MCP tool does with dest=<ws>/extracted
+        rc, out = run("mod", "build", "--workspace", ws, "--json")
+        text = open(out["loose"][0], encoding="utf-8").read()
+        assert rc == 0 and "777" not in text and "<Impulse>240</Impulse>" in text and "not included" in out["warnings"][0], out
+        # without the game the extracted tables are all there is, and the result says so
+        os.environ["SRFORGE_GAME_SRIV"] = os.path.join(ws, "gone")
+        rc, out = run("mod", "build", "--workspace", ws, "--json")
+        assert rc == 0 and "could not be checked" in out["warnings"][0], out
+        assert "could not be checked" in open(out["install_guide"], encoding="utf-8").read()
+
+
+def _mod(root, name, damage=None):
+    os.makedirs(os.path.join(root, name))
+    if damage:
+        with open(os.path.join(root, name, "weapons.xtbl"), "w", encoding="utf-8") as fh:
+            fh.write(make_xtbl([("Pump Shotgun", {"Weapon": {"Damage": "85", "Impulse": "240"}}),
+                                ("SMG", {"Weapon": {"Damage": damage, "Clip_Size": "45"}})]))
+    return os.path.join(root, name)
+
+
+def t_merge_folders():
+    with forge("sriv") as (run, root, _dirs):
+        mod, modb, empty = _mod(root, "Mod", "40"), _mod(root, "ModB", "60"), _mod(root, "Empty")
+        spaces = os.path.join(root, "home", "Workspaces")
+
+        def merge(*mods):
+            return run("merge", "--game", "sriv", *mods, "--json")
+        for order, winner in (((mod, modb), "60"), ((modb, mod), "40")):
+            rc, out = merge(*order)
+            entry = json.load(open(out["report"], encoding="utf-8"))[0]
+            assert rc == 0 and entry["mods"] == [os.path.basename(m) for m in order], entry
+            assert out["conflicts"] == 1 and f"<Damage>{winner}</Damage>" in open(out["loose"][0]).read(), out
+        before = sorted(os.listdir(spaces))
+        rc, out = merge(empty)
+        assert rc == 2 and out["error"]["code"] == "SRF-MERGE-005", out
+        bad = _mod(root, "Bad", "9")
+        good = open(os.path.join(bad, "weapons.xtbl"), encoding="utf-8").read()
+        with open(os.path.join(bad, "weapons.xtbl"), "w") as fh:
+            fh.write(good[:-9])
+        rc, out = merge(mod, bad)
+        assert rc == 2 and os.path.join(bad, "weapons.xtbl") in out["error"]["message"], out
+        assert sorted(os.listdir(spaces)) == before, "a failed merge left a workspace"
+        with open(os.path.join(bad, "weapons.xtbl"), "w") as fh:
+            fh.write(good)
+        rc, out = merge(empty, bad)
+        assert rc == 0 and empty in out["warnings"][0], out
+
+
+def t_set_replaces_a_whole_value_or_refuses():
+    x = xtbl_mod.Xtbl("<root><Table><W><Name><!-- who -->Gun</Name><P><S>1</S></P><D><!-- n -->85<!-- m --></D><E>1<!-- x -->2</E></W></Table></root>")
+    old = xtbl_mod.Xtbl(x.tostring())
+    before = x.tostring()
+    for change in (lambda: x.set_field("Gun", "P", 5), lambda: x.multiply_field("Gun", "P", 2)):
+        try:
+            change()
+            raise AssertionError("a field that holds fields was given a value")
+        except ValueError:
+            assert x.tostring() == before
+    x.multiply_field("Gun", "D", 2)
+    x.set_field("Gun", "E", 7)
+    assert "<D><!-- n -->170<!-- m --></D><E>7<!-- x --></E>" in x.tostring(), x.tostring()
+    assert [(c["field"], c["old"], c["new"]) for c in xtbl_mod.semantic_diff(old, x)] == [("D", "85", "170"), ("E", "12", "7")]
+    from srforge.core import merger
+    assert [c["field"] for c in merger.diff_table(old, x)["changed"]] == ["D", "E"]
+    x.root.find("Table/W/P").text = "5"  # stray text between fields is a change too
+    assert ("P", "", "5") in [(c["field"], c["old"], c["new"]) for c in xtbl_mod.semantic_diff(old, x)]
+    for value, want in ((1e300, f"{1e300:.0f}"), (0.00001, "0.00001"), (56.25, "56.25")):
+        x.set_field("Gun", "D", value)
+        assert xtbl_mod.text_of(x.get_field("Gun", "D")) == want, want
+    with forge("sriv") as (run, _root, _dirs):
+        ws = run("mod", "new", "V", "--game", "sriv", "--json")[1]["workspace"]
+        base = {"operation": "multiply", "file": "weapons.xtbl", "record": "SMG", "field": "Weapon/Damage"}
+        for change, code in (({"value": {"a": 1}}, "SRF-JOB-001"), ({"value": [2]}, "SRF-JOB-001"),
+                             ({"value": True}, "SRF-JOB-001"), ({"value": "lots"}, "SRF-JOB-001"),
+                             ({"value": float("nan")}, "SRF-JOB-001"), ({"value": float("inf")}, "SRF-JOB-001"),
+                             ({"value": 10 ** 400}, "SRF-JOB-001"),
+                             ({"operation": "set", "value": {"a": 1}}, "SRF-JOB-001"),
+                             ({"operation": "set", "value": float("nan")}, "SRF-JOB-001"),
+                             ({"operation": "set", "field": "Weapon", "value": 5}, "SRF-JOB-006"),
+                             ({"value": 1.7e308}, "SRF-JOB-006"),
+                             ({"field": "Weapon[", "value": 2}, "SRF-JOB-005"),
+                             ({"field": "Weapon[7]", "value": 2}, "SRF-JOB-005"),
+                             ({"field": ".//Damage", "value": 2}, "SRF-JOB-005")):
+            _write_jobs(ws, {**base, **change})
+            rc, out = run("mod", "build", "--workspace", ws, "--json")
+            assert (rc, out.get("error", {}).get("code")) == (2, code), (change, out)
+        assert not os.listdir(os.path.join(ws, "release"))
+        rc, out = run("xtbl", "query", "--file", "weapons.xtbl", "--record", "SMG", "--field", "Weapon[", "--game", "sriv", "--json")
+        assert rc == 2 and out["error"]["code"] == "SRF-XTBL-E05", out
+        for text in ("[1]", "{", '"x"'):
+            with open(os.path.join(ws, "project.json"), "w") as fh:
+                fh.write(text)
+            rc, out = run("mod", "build", "--workspace", ws, "--json")
+            assert rc == 2 and out["error"]["code"] == "SRF-WS-005", out
+
+
+def t_damaged_packfiles_are_named():
+    for game in ("srtt", "sriv"):
+        with forge(game) as (run, _root, dirs):
+            path = os.path.join(dirs[game], "patch_compressed.vpp_pc")
+            query = ["xtbl", "query", "--file", "weapons.xtbl", "--record", "SMG", "--game", game, "--json"]
+
+            def damaged():
+                rc, out = run(*query)
+                assert rc == 2 and out["error"]["code"] == "SRF-DATA-001" and path in out["error"]["message"], (game, out)
+            raw = bytearray(open(path, "rb").read())
+            at = packfile.open_packfile(path).data_offset
+            raw[at + 4:at + 40] = b"\xff" * 36
+            with open(path, "wb") as fh:
+                fh.write(raw)
+            damaged()
+            table = make_xtbl([("SMG", {"Weapon": {"Damage": "33"}})]).encode()
+            for condensed, compressed in ((False, False), (True, False), (True, True)):
+                packfile.write_packfile(game, path, {"weapons.xtbl": table}, condensed=condensed, compressed=compressed)
+                assert run(*query)[0] == 0
+                with open(path, "r+b") as fh:
+                    fh.truncate(os.path.getsize(path) - 20)
+                damaged()
+                ws = run("mod", "new", f"T{condensed}{compressed}", "--game", game, "--json")[1]["workspace"]
+                assert run("asset", "extract", "--name", "weapons.xtbl", "--workspace", ws, "--game", game, "--json")[0] == 2
+                assert not os.listdir(os.path.join(ws, "extracted")), "a cut-off file was written"
+
+
 def t_named_folder_beats_steam_and_edition_is_shown():
     with forge("sriv") as (run, root, dirs):
         steam = os.path.join(root, "steamlib")
@@ -687,7 +821,7 @@ def t_every_named_command_exists():
     assert seen > 15, seen
 
 
-def t_table_round_trip_keeps_everything():
+def t_table_round_trip_keeps_its_content():
     text = ('<?xml version="1.0" encoding="utf-8"?>\r\n<!-- file comment -->\r\n<root a="Bonnie &amp; Clyde">\r\n'
             '\t<Table>\r\n\t\t<Weapon><!-- inner --><Name>Gun</Name><Clip unit="rounds">6</Clip><T>a &lt; b</T></Weapon>\r\n'
             '\t</Table>\r\n</root>\r\n<!-- end -->\r\n')
@@ -769,7 +903,21 @@ def t_mcp_documented_order_over_stdio():
             assert os.path.isfile(os.path.join(ws, "build-receipt.json"))
             assert call("sr_conflicts", workspace_a=ws, workspace_b=ws)[1]["conflicts"] == ["weapons.xtbl"]
             assert call("sr_conflicts", workspace_a=ws, workspace_b=ws + "x")[1]["error"] == "SRF-WS-002"
-            assert call("sr_mod_build")[1]["error"] == "SRF-DATA-001"  # missing argument
+            for tool, args in (("sr_mod_build", {}), ("sr_mod_build", {"workspace": 5}), ("sr_mod_build", [ws]),
+                               ("sr_doctor", "x"), ("sr_nope", {}), (["sr_doctor"], {}),
+                               ("sr_asset_search", {"game": "srtt", "pattern": ["w"]}),
+                               ("sr_asset_search", {"game": "srtt", "pattern": "w", "limit": "many"}),
+                               ("sr_asset_search", {"game": "srtt", "pattern": "w", "limit": True}),
+                               ("sr_asset_search", {"game": "srtt", "pattern": "w", "limit": -1}),
+                               ("sr_xtbl_query", {"game": "sr2", "file": "w", "record": "r"}),
+                               ("sr_xtbl_query", {"game": "srtt", "file": "w", "record": "r", "installed": "yes"})):
+                r = ask("tools/call", name=tool, arguments=args)
+                assert r["isError"] and json.loads(r["content"][0]["text"])["error"] == "SRF-MCP-001", (tool, args, r)
+            proc.stdin.buffer.write(b'{"jsonrpc": "2.0", "id": 1, "method": "p\xffing"}\n')
+            proc.stdin.flush()
+            assert json.loads(proc.stdout.readline())["error"]["code"] == -32700
+            send("[" * 200000)  # deeper than the JSON parser goes
+            assert json.loads(proc.stdout.readline())["error"]["code"] == -32700
             send("not json")
             assert json.loads(proc.stdout.readline())["error"]["code"] == -32700
             send('[{"jsonrpc": "2.0", "id": 7, "method": "ping"}, {"jsonrpc": "2.0", "method": "x"}]')
@@ -813,10 +961,14 @@ if __name__ == "__main__":
     check("asm update reads a v06 str2", t_asm_update_reads_v06)
     check("an installed loose file is not the original", t_installed_loose_file_does_not_become_the_original)
     check("each package holds its own table; loose files staged", t_each_package_holds_its_own_table)
+    check("an extracted installed copy never becomes the base", t_installed_copy_never_becomes_the_base)
+    check("merge folders: order, no tables, clean retry", t_merge_folders)
+    check("set replaces a whole value or refuses", t_set_replaces_a_whole_value_or_refuses)
+    check("damaged packfiles are named, never extracted", t_damaged_packfiles_are_named)
     check("named folder beats Steam; edition shown", t_named_folder_beats_steam_and_edition_is_shown)
     check("errors are one envelope with an exit code", t_errors_are_one_envelope)
     check("every command a text names exists", t_every_named_command_exists)
-    check("table round trip keeps everything", t_table_round_trip_keeps_everything)
+    check("table round trip keeps its content", t_table_round_trip_keeps_its_content)
     check("--version and capabilities", t_version_and_capabilities)
     check("MCP: documented order over stdio", t_mcp_documented_order_over_stdio)
 

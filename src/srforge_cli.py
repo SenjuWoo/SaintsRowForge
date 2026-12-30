@@ -109,8 +109,9 @@ def cmd_asset(args):
         return ExitCode.OK
     load_workspace(_need(args.workspace, "--workspace",
                          "srforge asset extract --name <file> --workspace <ws> --game sriv"))
-    _emit(modbuild.extract_to(flow.index_for(args.game), name, os.path.join(args.workspace, "extracted"),
-                              installed=args.installed))
+    # extracted/ is for the packed originals a build starts from; an installed copy goes beside it
+    folder = os.path.join(args.workspace, "installed" if args.installed else "extracted")
+    _emit(modbuild.extract_to(flow.index_for(args.game), name, folder, installed=args.installed))
     return ExitCode.OK
 
 
@@ -175,7 +176,7 @@ def build_parser():
     sp.add_argument("--game", required=True, choices=flow.GAMES)
     sp.add_argument("--name")
     sp.add_argument("--workspace")
-    sp.add_argument("--installed", action="store_true", help="extract the installed loose file, not the packed original")
+    sp.add_argument("--installed", action="store_true", help="extract the installed loose file into installed/, not the packed original")
 
     sp = command("xtbl", cmd_xtbl, "read a table value")
     sp.add_argument("op", choices=["query"])

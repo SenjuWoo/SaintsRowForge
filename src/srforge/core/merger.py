@@ -42,13 +42,13 @@ def _canon(el):
     formatting noise while preserving meaningful internal text."""
     return (el.tag,
             tuple(sorted(el.attrib.items())),
-            (el.text or "").strip(),
+            xtbl_mod.text_of(el).strip(),
             tuple(_canon(c) for c in el if isinstance(c.tag, str)))
 
 
 def _rec_name(r):
     n = r.find("Name")
-    return (n.text or "").strip() if n is not None else None
+    return xtbl_mod.text_of(n).strip() if n is not None else None
 
 
 def _rec_map(x):
@@ -130,7 +130,8 @@ def merge_tables(vanilla_dir, mod_dirs, out_dir):
     # layer order = CLI arg order (documented 'later wins'); within one dir,
     # walk order sorted for run-to-run determinism
     for fname, paths in sorted(find_tables(mod_dirs).items()):
-        paths = [p for d in mod_dirs for p in sorted(x for x in paths if x.startswith(d))]
+        # join(d, "") ends in a separator: "Mod" must not claim the files of "ModB"
+        paths = [p for d in mod_dirs for p in sorted(x for x in paths if x.startswith(os.path.join(d, "")))]
         van_path = os.path.join(vanilla_dir, os.path.basename(fname))
         if not os.path.isfile(van_path):
             # no vanilla twin -> cannot three-way diff; skip, don't abort

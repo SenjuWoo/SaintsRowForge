@@ -25,6 +25,8 @@ file_formats.md in Kinzie's Toy Box.
 import struct
 import zlib
 
+from .vpp import whole
+
 DESCRIPTOR = 0x51890ACE
 VERSION = 6
 HEADER_SIZE = 0x17C
@@ -129,7 +131,7 @@ class Vpp06File:
                 self._payload = d.decompress(blob) + d.flush()
                 if len(self._payload) < self.data_size:
                     raise ValueError("decompressed size mismatch")
-            return self._payload[entry.start:entry.start + entry.size]
+            return whole(entry, self._payload[entry.start:entry.start + entry.size])
         off = self.data_offset + entry.start
         if self.is_compressed:
             # ponytail: vanilla v06 streams aren't always cleanly terminated;
@@ -141,7 +143,7 @@ class Vpp06File:
             if len(out) != entry.size:
                 raise ValueError(f"entry {entry.name} inflate size mismatch")
             return out
-        return self.raw[off:off + entry.size]
+        return whole(entry, self.raw[off:off + entry.size])
 
     def get(self, name: str) -> bytes:
         low = name.lower()
@@ -189,7 +191,7 @@ def write_vpp06(path, files, condensed=True, compressed=True):
         f.write(body)
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # python -m srforge.formats.vpp06
     import os
     import tempfile
     payload = b"The quick brown fox" * 1000

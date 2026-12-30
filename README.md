@@ -14,11 +14,11 @@
 
 Saints Row Forge is a modding workbench for **Saints Row: The Third** (PC) and
 **Saints Row IV** (PC) that people and AI agents can both drive. It reads the
-game's packfiles with its own Python engines (VPP, XTBL, ASM, strings), applies
-your table edits from a small job file, checks that nothing else changed, and
-writes the finished tables plus a packed `.vpp_pc` with a SHA-256 receipt. Your
-game folder is never written. Use it from the CLI or from any MCP-capable agent (Hermes,
-Claude Desktop, Codex, ...).
+game's packfiles (VPP) and the tables in them (XTBL) with its own Python code,
+applies your table edits from a small job file, checks that nothing else
+changed, and writes the finished tables plus a packed `.vpp_pc` with a SHA-256
+receipt. Your game folder is never written. Use it from the CLI or from any
+MCP-capable agent (Hermes, Claude Desktop, Codex, ...).
 
 ## What you get
 
@@ -256,7 +256,7 @@ python tests\run_tests.py
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-Installer.ps1
 ```
 
-The suite runs 34 checks with no pytest and no game assets: format round-trips,
+The suite runs 38 checks with no pytest and no game assets: format round-trips,
 packfile bytes against the reference writers, precedence, failure paths, the
 scope guard, the merge engine, and end-to-end CLI and MCP runs against synthetic
 fixtures in each game's packfile version (`tests/fixtures.py`). The installer tests cover fresh install, data

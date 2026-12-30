@@ -1,12 +1,14 @@
-"""XTBL engine: parse / query / patch / diff, keeping everything an edit does not name.
+"""XTBL engine: parse / query / patch / diff, keeping the content an edit does not name.
 
 Saints Row XTBLs are XML in which a record's identity is its <Name> child and
 comments document the fields. The tree keeps comments, attributes and
 whitespace; the text around the root element (declaration, file comments) is
-kept as it is, because ElementTree drops it.
+kept as it is, because ElementTree drops it. Not kept: the form of empty elements
+and quotes, CDATA sections, a DOCTYPE, and mixed line endings.
 """
-import xml.etree.ElementTree as ET
+import math
 import re
+import xml.etree.ElementTree as ET
 
 _MISC = r"(?:\s|<!--.*?-->|<\?.*?\?>)*"
 _PROLOG = re.compile(_MISC, re.S)
@@ -46,7 +48,10 @@ class Xtbl:
             text = raw.decode(encoding)
         except LookupError:
             raise ValueError(f"{path}: unknown text encoding {encoding!r}")
-        x = cls(text.replace("\r\n", "\n"))
+        try:
+            x = cls(text.replace("\r\n", "\n"))
+        except ET.ParseError as e:
+            raise ValueError(f"{path} is not valid XML: {e}")
         x.encoding = encoding
         x.newline = "\r\n" if "\r\n" in text else "\n"
         return x
@@ -84,7 +89,7 @@ class Xtbl:
         low = name.lower()
         for r in self.records():
             n = r.find("Name")
-            if n is not None and (n.text or "").strip().lower() == low:
+            if n is not None and text_of(n).strip().lower() == low:
                 return r
         return None
 
@@ -96,24 +101,28 @@ class Xtbl:
             raise KeyError(f"record {record_name!r} not found")
         el = r
         for part in field_path.split("/"):
+            # compared by name, not ElementTree's find(): a field is not an XPath expression
             numbered = re.fullmatch(r"(.+)\[(\d+)\]", part)
-            if numbered:
-                same = el.findall(numbered[1])
-                el = same[int(numbered[2])] if int(numbered[2]) < len(same) else None
-            else:
-                el = el.find(part)
-            if el is None:
+            tag, nth = (numbered[1], int(numbered[2])) if numbered else (part, 0)
+            same = [c for c in el if c.tag == tag]
+            if nth >= len(same):
                 raise KeyError(f"field {field_path!r} not found in {record_name!r}")
+            el = same[nth]
         return el
 
     def set_field(self, record_name: str, field_path: str, value):
         el = self.get_field(record_name, field_path)
-        el.text = _fmt_value(el.text, value)
+        inner = [c.tag for c in el if isinstance(c.tag, str)]
+        if inner:
+            raise ValueError(f"field {field_path!r} holds other fields ({', '.join(inner[:5])}), not a value; "
+                             f"name one of them, such as {field_path}/{inner[0]}")
+        _set_text(el, _fmt_value(text_of(el), value))
 
     def multiply_field(self, record_name: str, field_path: str, factor: float):
-        cur = _to_number(self.get_field(record_name, field_path).text)
-        self.set_field(record_name, field_path, cur * factor)
-        return cur * factor
+        self.set_field(record_name, field_path, _to_number(text_of(self.get_field(record_name, field_path))) * factor)
+
+    def add_field(self, record_name: str, field_path: str, amount: float):
+        self.set_field(record_name, field_path, _to_number(text_of(self.get_field(record_name, field_path))) + amount)
 
     def _container(self, record):
         """The element that holds `record`: <Records> in some tables, <Table> in others (weapons.xtbl)."""
@@ -132,7 +141,7 @@ class Xtbl:
         dup = copy.deepcopy(src)
         name_el = dup.find("Name")
         if name_el is not None:
-            name_el.text = new_name
+            _set_text(name_el, new_name)
         box = self._container(src)
         box.insert(list(box).index(src) + 1, dup)
         return True
@@ -149,7 +158,7 @@ class Xtbl:
         names = []
         for r in self.records():
             n = r.find("Name")
-            names.append((n.text or "").strip() if n is not None else None)
+            names.append(text_of(n).strip() if n is not None else None)
         seen = {}
         for i, nm in enumerate(names):
             if nm is None:
@@ -195,20 +204,20 @@ def _diff_elem(ea, eb, rec, path, out):
         ael = ca.get((tag, i))
         if ael is None:
             out.append({"type": "field_added", "record": rec, "field": p,
-                        "new": (bel.text or "")})
+                        "new": text_of(bel)})
             continue
-        at = (ael.text or "")
-        bt = (bel.text or "")
+        at, bt = text_of(ael), text_of(bel)
         if any(isinstance(c.tag, str) for c in [*ael, *bel]):
             _diff_elem(ael, bel, rec, p, out)
-        elif at != bt:
+            at, bt = at.strip(), bt.strip()  # between fields only stray text counts, not indentation
+        if at != bt:
             out.append({"type": "field_changed", "record": rec, "field": p,
                         "old": at, "new": bt})
     for (tag, i), ael in ca.items():
         if (tag, i) not in cb:
             p = (f"{path}/" if path else "") + tag + (f"[{i}]" if tag in repeated else "")
             out.append({"type": "field_removed", "record": rec, "field": p,
-                        "old": (ael.text or "")})
+                        "old": text_of(ael)})
 
 
 def _slots(e) -> dict:
@@ -225,7 +234,22 @@ def _slots(e) -> dict:
 
 def _name(r):
     n = r.find("Name")
-    return (n.text or "").strip() if n is not None else None
+    return text_of(n).strip() if n is not None else None
+
+
+def text_of(e):
+    """An element's own text. ElementTree keeps what follows a comment in the comment's tail,
+    so <D><!-- n -->85</D> has no .text."""
+    return (e.text or "") + "".join(c.tail or "" for c in e)
+
+
+def _set_text(e, new):
+    """Replace the whole value, comments kept: it goes where the old one stood."""
+    holders = [(e, "text")] + [(c, "tail") for c in e]
+    old = next((h for h in holders if (getattr(*h) or "").strip()), holders[0])
+    for h in holders:
+        if h is old or (getattr(*h) or "").strip():
+            setattr(*h, new if h is old else None)
 
 
 _NUM_RE = re.compile(r"^-?\d+(\.\d+)?$")
@@ -241,10 +265,11 @@ def _to_number(text):
 def _fmt_value(old_text, new_value):
     """Keep float formatting sane: avoid 106.25000000000001-style artifacts."""
     if isinstance(new_value, float):
-        s = repr(round(new_value, 6)).rstrip("0").rstrip(".")
+        if not math.isfinite(new_value):
+            raise ValueError(f"the result is not a finite number ({new_value})")
         if old_text and "." not in old_text and new_value.is_integer():
             return str(int(new_value))
-        return s
+        return f"{new_value:.6f}".rstrip("0").rstrip(".")
     return str(new_value)
 
 

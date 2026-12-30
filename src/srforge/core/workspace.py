@@ -56,8 +56,16 @@ def load_workspace(path):
     if not os.path.isfile(pj):
         raise ForgeError("SRF-WS-002", f"no workspace at {path!r} (project.json is missing)",
                          hint="run: srforge project new <name> --game sriv")
-    with open(pj, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(pj, "r", encoding="utf-8-sig") as f:
+            meta = json.load(f)
+        if isinstance(meta, dict):
+            return meta
+        problem = "it holds no JSON object"
+    except ValueError as e:
+        problem = f"not valid JSON: {e}"
+    raise ForgeError("SRF-WS-005", f"{pj} cannot be read: {problem}",
+                     hint='it needs at least {"name": "<name>", "game": "sriv"}')
 
 
 def save_workspace_meta(path, meta):

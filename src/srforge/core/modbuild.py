@@ -4,8 +4,11 @@ flow.py puts them in order for the CLI and the MCP server. Vanilla sources are
 never written.
 """
 import json
+import math
 import os
 import shutil
+import struct
+import zlib
 
 from .receipts import ForgeError, sha256_file
 from ..formats import packfile, xtbl as xtbl_mod
@@ -14,6 +17,14 @@ from ..formats import packfile, xtbl as xtbl_mod
 def clone_name(op):
     """The new record's name: "value", or "new_name"."""
     return op.get("value") if isinstance(op.get("value"), str) else op.get("new_name")
+
+
+def _finite(value):
+    """A job number: finite, and not true/false. Text such as "1.25" counts."""
+    try:
+        return not isinstance(value, bool) and math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def op_problems(op):
@@ -36,8 +47,13 @@ def op_problems(op):
     elif kind:
         if not isinstance(op.get("field"), str):
             out.append(f"'field' is missing in {where}")
-        if op.get("value") is None:
+        value = op.get("value")
+        if value is None:
             out.append(f"'value' is missing in {where}")
+        elif kind in ("multiply", "add") and not _finite(value):
+            out.append(f"'value' must be a finite number in {where}")
+        elif isinstance(value, (dict, list)) or isinstance(value, float) and not math.isfinite(value):
+            out.append(f"'value' must be text or a finite number in {where}")
     return out
 
 
@@ -79,8 +95,13 @@ def extract_to(index, logical, dest_dir, installed=False):
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     info = {"logical": hit["logical"], "precedence_order": hit["precedence_order"], "path": dst}
     if hit["kind"] == "vpp":
+        try:
+            data = packfile.open_packfile(hit["container"]).get(hit["logical"])
+        except (ValueError, struct.error, zlib.error) as e:
+            raise ForgeError("SRF-DATA-001", f"cannot read {hit['logical']} from {hit['container']}: {e}",
+                             hint="the packfile is damaged; let Steam verify the game files")
         with open(dst, "wb") as f:
-            f.write(packfile.open_packfile(hit["container"]).get(hit["logical"]))
+            f.write(data)
         info["source"] = os.path.basename(hit["container"])
     else:
         shutil.copy2(hit["container"], dst)
@@ -108,8 +129,7 @@ def apply_ops(ops, extracted_dir, working_dir):
             raise ForgeError("SRF-JOB-002",
                              f"'{fname}' was not extracted; add an extract step or check spelling")
         dst = os.path.join(working_dir, fname)
-        shutil.copy2(src, dst)  # patch on top of vanilla copy
-        x = xtbl_mod.Xtbl.load(dst)
+        x = xtbl_mod.Xtbl.load(src)
         for op in fops:
             kind = op.get("operation", "").lower()
             rec = op.get("record")
@@ -118,22 +138,21 @@ def apply_ops(ops, extracted_dir, working_dir):
                 old = None
                 if field and op.get("operation") not in ("clone_record",):
                     try:
-                        old = x.get_field(rec, field).text if rec else None
+                        old = xtbl_mod.text_of(x.get_field(rec, field)) if rec else None
                     except KeyError:
                         pass
                 if kind == "multiply":
                     x.multiply_field(rec, field, float(op["value"]))
-                    results.append({"op": op, "old": str(old),
-                                    "new": x.get_field(rec, field).text})
+                    results.append({"op": op, "old": old,
+                                    "new": xtbl_mod.text_of(x.get_field(rec, field))})
                 elif kind == "set":
                     x.set_field(rec, field, op["value"])
                     results.append({"op": op, "old": old,
-                                    "new": x.get_field(rec, field).text})
+                                    "new": xtbl_mod.text_of(x.get_field(rec, field))})
                 elif kind == "add":
-                    cur = float(x.get_field(rec, field).text)
-                    x.set_field(rec, field, cur + float(op["value"]))
-                    results.append({"op": op, "old": str(cur),
-                                    "new": x.get_field(rec, field).text})
+                    x.add_field(rec, field, float(op["value"]))
+                    results.append({"op": op, "old": old,
+                                    "new": xtbl_mod.text_of(x.get_field(rec, field))})
                 elif kind == "clone_record":
                     if not x.clone_record(rec, clone_name(op)):
                         raise ForgeError("SRF-JOB-003",
@@ -143,7 +162,7 @@ def apply_ops(ops, extracted_dir, working_dir):
                     raise ForgeError("SRF-JOB-004", f"unknown operation {kind!r}")
             except KeyError as e:
                 raise ForgeError("SRF-JOB-005", f"{fname}: {e}", hint=json.dumps(op))
-            except ValueError as e:
+            except (ValueError, OverflowError) as e:
                 raise ForgeError("SRF-JOB-006", f"{fname}: {e}", hint=json.dumps(op))
         probs = x.validate()
         if probs:
@@ -223,8 +242,8 @@ def guard_scope(ops, changes):
         raise ForgeError(
             "SRF-DIFF-001",
             f"changed without a job naming it: {', '.join(names[:10])}",
-            hint="working/ holds a change no job names. After removing a job, also delete its table from working/: "
-                 + ", ".join(sorted({c["file"] for c in unexpected if c.get("file")})))
+            hint="run patch again if the jobs or the game changed since. After removing a job, also delete its "
+                 "table from working/: " + ", ".join(sorted({c["file"] for c in unexpected if c.get("file")})))
     return True
 
 
